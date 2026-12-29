@@ -1,0 +1,49 @@
+module std::mem
+
+import std::win
+
+const DEFAULT_ARENA_BYTES: u64 = 67108864
+
+global g_arena_base: u64 = 0
+global g_arena_cursor: u64 = 0
+global g_arena_end: u64 = 0
+
+pub func alignUp(value: i64, alignment: i64) -> i64 = (value + alignment - 1) & ~(alignment - 1)
+
+pub func initDefaultArena(byte_count: u64) -> *u8:
+    val base = win::VirtualAlloc(null, byte_count, win::MEM_COMMIT_RESERVE, win::PAGE_READWRITE)
+    if base == null:
+        win::ExitProcess(2)
+    g_arena_base   = base cast u64
+    g_arena_cursor = base cast u64
+    g_arena_end    = (base cast u64) + byte_count
+    return base
+
+pub func arenaAlloc(byte_count: i64) -> *u8:
+    if g_arena_base == 0:
+        initDefaultArena(DEFAULT_ARENA_BYTES)
+    val clamped = byte_count <= 0 ? 8 : byte_count
+    val aligned = ((clamped + 7) & ~7) cast u64
+    val address = g_arena_cursor
+    if address + aligned > g_arena_end:
+        win::ExitProcess(2)
+    g_arena_cursor = address + aligned
+    return address cast *u8
+
+pub func arenaUsedBytes() -> u64 = g_arena_cursor - g_arena_base
+
+pub func copyMemory(destination: *u8, source: *u8, byte_count: i64) -> *u8:
+    for index in 0..byte_count:
+        destination[index] = source[index]
+    return destination
+
+pub func fillMemory(destination: *u8, byte_value: u8, byte_count: i64) -> *u8:
+    for index in 0..byte_count:
+        destination[index] = byte_value
+    return destination
+
+pub func compareMemory(left: *u8, right: *u8, byte_count: i64) -> i64:
+    for index in 0..byte_count:
+        if left[index] != right[index]:
+            return (left[index] cast i64) - (right[index] cast i64)
+    return 0

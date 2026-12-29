@@ -1,0 +1,170 @@
+module std::hash
+
+import std::mem
+import std::fs
+
+func rotateRight32(value: u32, bits: u32) -> u32 = (value >> bits) | (value << (32 - bits))
+
+func sha256RoundConstant(index: i64) -> u32:
+    return match index:
+        0  => 0x428a2f98
+        1  => 0x71374491
+        2  => 0xb5c0fbcf
+        3  => 0xe9b5dba5
+        4  => 0x3956c25b
+        5  => 0x59f111f1
+        6  => 0x923f82a4
+        7  => 0xab1c5ed5
+        8  => 0xd807aa98
+        9  => 0x12835b01
+        10 => 0x243185be
+        11 => 0x550c7dc3
+        12 => 0x72be5d74
+        13 => 0x80deb1fe
+        14 => 0x9bdc06a7
+        15 => 0xc19bf174
+        16 => 0xe49b69c1
+        17 => 0xefbe4786
+        18 => 0x0fc19dc6
+        19 => 0x240ca1cc
+        20 => 0x2de92c6f
+        21 => 0x4a7484aa
+        22 => 0x5cb0a9dc
+        23 => 0x76f988da
+        24 => 0x983e5152
+        25 => 0xa831c66d
+        26 => 0xb00327c8
+        27 => 0xbf597fc7
+        28 => 0xc6e00bf3
+        29 => 0xd5a79147
+        30 => 0x06ca6351
+        31 => 0x14292967
+        32 => 0x27b70a85
+        33 => 0x2e1b2138
+        34 => 0x4d2c6dfc
+        35 => 0x53380d13
+        36 => 0x650a7354
+        37 => 0x766a0abb
+        38 => 0x81c2c92e
+        39 => 0x92722c85
+        40 => 0xa2bfe8a1
+        41 => 0xa81a664b
+        42 => 0xc24b8b70
+        43 => 0xc76c51a3
+        44 => 0xd192e819
+        45 => 0xd6990624
+        46 => 0xf40e3585
+        47 => 0x106aa070
+        48 => 0x19a4c116
+        49 => 0x1e376c08
+        50 => 0x2748774c
+        51 => 0x34b0bcb5
+        52 => 0x391c0cb3
+        53 => 0x4ed8aa4a
+        54 => 0x5b9cca4f
+        55 => 0x682e6ff3
+        56 => 0x748f82ee
+        57 => 0x78a5636f
+        58 => 0x84c87814
+        59 => 0x8cc70208
+        60 => 0x90befffa
+        61 => 0xa4506ceb
+        62 => 0xbef9a3f7
+        _  => 0xc67178f2
+
+func hexNibbleUpper(nibble: u32) -> u8 =
+    (nibble < 10 ? (('0' cast u32) + nibble) : (('A' cast u32) + (nibble - 10))) cast u8
+
+// FIPS 180-4 SHA-256 returning a 64-character uppercase hex digest.
+pub func sha256Bytes(data: *u8, byte_length: i64) -> *u8:
+    val padded_length = (byte_length + 9 + 63) & ~63
+    val message = mem::arenaAlloc(padded_length)
+    mem::fillMemory(message, 0, padded_length)
+    if byte_length > 0:
+        mem::copyMemory(message, data, byte_length)
+    message[byte_length] = 0x80
+
+    val bit_length = (byte_length cast u64) * 8
+    for byte_index in 0..8:
+        val shift = ((7 - byte_index) * 8) cast u64
+        message[padded_length - 8 + byte_index] = ((bit_length >> shift) & 0xFF) cast u8
+
+    var h0: u32 = 0x6a09e667
+    var h1: u32 = 0xbb67ae85
+    var h2: u32 = 0x3c6ef372
+    var h3: u32 = 0xa54ff53a
+    var h4: u32 = 0x510e527f
+    var h5: u32 = 0x9b05688c
+    var h6: u32 = 0x1f83d9ab
+    var h7: u32 = 0x5be0cd19
+
+    var schedule: [u32; 64]
+    var block_offset = 0
+    while block_offset < padded_length:
+        for index in 0..16:
+            val pos = block_offset + index * 4
+            val b0 = (message[pos]     cast u32) << 24
+            val b1 = (message[pos + 1] cast u32) << 16
+            val b2 = (message[pos + 2] cast u32) << 8
+            val b3 = message[pos + 3]  cast u32
+            schedule[index] = b0 | b1 | b2 | b3
+
+        for index in 16..64:
+            val w15 = schedule[index - 15]
+            val w2  = schedule[index - 2]
+            val s0 = rotateRight32(w15, 7) ^ rotateRight32(w15, 18) ^ (w15 >> 3)
+            val s1 = rotateRight32(w2, 17) ^ rotateRight32(w2, 19) ^ (w2 >> 10)
+            schedule[index] = schedule[index - 16] + s0 + schedule[index - 7] + s1
+
+        var a = h0
+        var b = h1
+        var c = h2
+        var d = h3
+        var e = h4
+        var f = h5
+        var g = h6
+        var h = h7
+
+        for round in 0..64:
+            val sigma1 = rotateRight32(e, 6) ^ rotateRight32(e, 11) ^ rotateRight32(e, 25)
+            val choose = (e & f) ^ ((~e) & g)
+            val temp1  = h + sigma1 + choose + sha256RoundConstant(round) + schedule[round]
+            val sigma0 = rotateRight32(a, 2) ^ rotateRight32(a, 13) ^ rotateRight32(a, 22)
+            val maj    = (a & b) ^ (a & c) ^ (b & c)
+            val temp2  = sigma0 + maj
+
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+
+        h0 += a
+        h1 += b
+        h2 += c
+        h3 += d
+        h4 += e
+        h5 += f
+        h6 += g
+        h7 += h
+        block_offset += 64
+
+    var state: [u32; 8]
+    state[0] = h0; state[1] = h1; state[2] = h2; state[3] = h3
+    state[4] = h4; state[5] = h5; state[6] = h6; state[7] = h7
+
+    val digest = mem::arenaAlloc(65)
+    for word_index in 0..8:
+        val word = state[word_index]
+        for nibble_index in 0..8:
+            val shift = ((7 - nibble_index) * 4) cast u32
+            digest[word_index * 8 + nibble_index] = hexNibbleUpper((word >> shift) & 15)
+    digest[64] = 0
+    return digest
+
+pub func sha256File(path: *u8) -> *u8 ! fs::IoError:
+    val content = fs::readFile(path)? escape
+    return sha256Bytes(content.data, content.length)

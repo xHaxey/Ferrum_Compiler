@@ -1,0 +1,894 @@
+module compiler::buildSystem
+
+import std::win
+import std::mem
+import std::alloc
+import std::str
+import std::io
+import std::fs
+import std::proc
+import std::hash
+import compiler::diagnostics as diag
+
+pub struct CliOptions:
+    input_path: *u8
+    output_path: *u8
+    include_dirs: **u8
+    include_dir_count: i64
+    dump_ir_path: *u8
+    want_dump_ir: bool
+    from_ir: bool
+    mod_cache_path: *u8
+
+struct ProjectPath:
+    dir: *u8
+    next: *ProjectPath
+
+struct ProjectTarget:
+    name: *u8
+    entry: *u8
+    out_path: *u8
+    next: *ProjectTarget
+
+struct ExpectedError:
+    substring: *u8
+    next: *ExpectedError
+
+struct ProjectTest:
+    name: *u8
+    src: *u8
+    has_exit: bool
+    expect_exit: i64
+    has_stdout: bool
+    expect_stdout: *u8
+    stdout_sha256_of: *u8
+    expect_errors: *ExpectedError
+    ir_roundtrip: bool
+    setup_file_path: *u8
+    setup_file_body: *u8
+    expect_file_path: *u8
+    expect_file_body: *u8
+    next: *ProjectTest
+
+struct ProjectManifest:
+    name: *u8
+    paths: *ProjectPath
+    targets: *ProjectTarget
+    has_selfhost: bool
+    selfhost_entry: *u8
+    selfhost_out: *u8
+    tests: *ProjectTest
+
+struct ManifestLine:
+    indent: i64
+    text: *u8
+    line_no: i64
+
+// Shared with std::fs::walkDirectory callback (which takes a stateless function pointer).
+global g_walk_max_mtime: u64 = 0
+
+func onWalkMtimeEntry(path: *u8, is_dir: bool):
+    if !is_dir && (str::endsWith(path, ".fe") || str::endsWith(path, ".fir")):
+        val mt = fs::fileModifiedTime(path)
+        if mt > g_walk_max_mtime:
+            g_walk_max_mtime = mt
+
+pub func nextCliArg(allocator: alloc::IAllocator, cursor_ptr: **u8) -> *u8:
+    var p = *cursor_ptr
+    while p[0] == ' ' || p[0] == '\t':
+        p = &p[1]
+    if p[0] == 0:
+        *cursor_ptr = p
+        return null
+    if p[0] == '"':
+        p = &p[1]
+        val start = p
+        var len = 0
+        while p[len] != 0 && p[len] != '"':
+            len += 1
+        val result = str::duplicateSliceWith(allocator, start, len)
+        p = &p[len]
+        if p[0] == '"':
+            p = &p[1]
+        *cursor_ptr = p
+        return result
+    val start = p
+    var len = 0
+    while p[len] != 0 && p[len] != ' ' && p[len] != '\t':
+        len += 1
+    val result = str::duplicateSliceWith(allocator, start, len)
+    *cursor_ptr = &p[len]
+    return result
+
+pub func parseCompilerCli(allocator: alloc::IAllocator) -> CliOptions ! diag::CompilerError:
+    var opts = CliOptions {
+        input_path: null,
+        output_path: null,
+        include_dirs: allocator.allocate(64 * 8) cast **u8,
+        include_dir_count: 0,
+        dump_ir_path: null,
+        want_dump_ir: false,
+        from_ir: false,
+        mod_cache_path: null
+    }
+    var cmd = win::GetCommandLineA()
+    nextCliArg(allocator, &cmd)
+    while true:
+        val arg = nextCliArg(allocator, &cmd)
+        if arg == null:
+            break
+        if str::equals(arg, "-o"):
+            val next = nextCliArg(allocator, &cmd)
+            if next == null:
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: expected output path after -o")
+            opts.output_path = next
+        elif str::equals(arg, "-I"):
+            val dir = nextCliArg(allocator, &cmd)
+            if dir == null:
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: expected directory path after -I")
+            if opts.include_dir_count < 64:
+                opts.include_dirs[opts.include_dir_count] = dir
+                opts.include_dir_count += 1
+        elif str::equals(arg, "--mod-cache"):
+            val cache_path = nextCliArg(allocator, &cmd)
+            if cache_path == null:
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: expected file path after --mod-cache")
+            opts.mod_cache_path = cache_path
+        elif str::equals(arg, "--dump-ir"):
+            opts.want_dump_ir = true
+            var peek_cmd = cmd
+            val maybe_path = nextCliArg(allocator, &peek_cmd)
+            if maybe_path != null && maybe_path[0] != '-':
+                val look_after = nextCliArg(allocator, &peek_cmd)
+                if look_after != null || opts.input_path != null || str::endsWith(maybe_path, ".fir"):
+                    opts.dump_ir_path = maybe_path
+                    nextCliArg(allocator, &cmd)
+        elif str::equals(arg, "--from-ir"):
+            opts.from_ir = true
+        elif opts.input_path == null:
+            opts.input_path = arg
+        else:
+            escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: unexpected argument")
+
+    if opts.input_path == null:
+        escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "Usage:\n  ferrum <build|run|test|selfhost|clean|init> [args]\n  ferrum <input.fe|input.fir> [-I <dir>] [--dump-ir [out.fir]] [--from-ir] [-o <output.exe>]")
+    if opts.output_path == null:
+        opts.output_path = "out.exe"
+    return opts
+
+pub object BuildSystem:
+    public:
+        func create(allocator: alloc::IAllocator, diagnostics: *diag::DiagnosticBag) -> BuildSystem:
+            return BuildSystem {
+                allocator: allocator,
+                diagnostics: diagnostics,
+                exit_code: 0
+            }
+
+        func exitCode(self) -> i64 = self.exit_code
+
+        func tryDispatch(var self) -> bool:
+            self.cleanupOldSelfBinary()
+            var cmd = win::GetCommandLineA()
+            nextCliArg(self.allocator, &cmd)
+            val subcommand = nextCliArg(self.allocator, &cmd)
+            if subcommand == null:
+                return false
+            if str::equals(subcommand, "build"):
+                self.exit_code = self.runCommandBuild(&cmd)
+                return true
+            if str::equals(subcommand, "run"):
+                self.exit_code = self.runCommandRun(&cmd)
+                return true
+            if str::equals(subcommand, "test"):
+                self.exit_code = self.runCommandTest(&cmd)
+                return true
+            if str::equals(subcommand, "selfhost"):
+                self.exit_code = self.runCommandSelfhost()
+                return true
+            if str::equals(subcommand, "clean"):
+                self.exit_code = self.runCommandClean()
+                return true
+            if str::equals(subcommand, "init"):
+                self.exit_code = self.runCommandInit(&cmd)
+                return true
+            return false
+
+    private:
+        allocator: alloc::IAllocator
+        diagnostics: *diag::DiagnosticBag
+        exit_code: i64
+
+        func selfExecutablePath(self) -> *u8:
+            val buf = self.allocator.allocate(512)
+            val n = win::GetModuleFileNameA(null, buf, 511)
+            if n == 0:
+                return "build\\ferrum.exe"
+            buf[n cast i64] = 0
+            return buf
+
+        func cleanupOldSelfBinary(self):
+            val self_path = self.selfExecutablePath()
+            val old_path  = str::concat(self_path, ".old")
+            if fs::fileExists(old_path):
+                fs::deleteFile(old_path)
+
+        func quoteArg(self, text: *u8) -> *u8:
+            var bb = alloc::ByteBuffer::create(self.allocator, str::length(text) + 4)
+            bb.writeByte('"')
+            bb.writeCString(text)
+            bb.writeByte('"')
+            return bb.asCString()
+
+        func buildCompileCommand(self, compiler_exe: *u8, src: *u8, out_exe: *u8, proj: *ProjectManifest, dump_ir_path: *u8) -> *u8:
+            var bb = alloc::ByteBuffer::create(self.allocator, 512)
+            bb.writeCString(self.quoteArg(compiler_exe))
+            bb.writeCString(" ")
+            bb.writeCString(self.quoteArg(src))
+            if proj != null:
+                var p = proj.paths
+                while p != null:
+                    bb.writeCString(" -I ")
+                    bb.writeCString(self.quoteArg(p.dir))
+                    p = p.next
+                bb.writeCString(" --mod-cache ")
+                bb.writeCString(self.quoteArg("build\\ferrum.modcache"))
+            if dump_ir_path != null:
+                bb.writeCString(" --dump-ir ")
+                bb.writeCString(self.quoteArg(dump_ir_path))
+            bb.writeCString(" -o ")
+            bb.writeCString(self.quoteArg(out_exe))
+            return bb.asCString()
+
+        func trimRight(s: *u8, var len: i64) -> i64:
+            while len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r'):
+                len -= 1
+            return len
+
+        func parseQuoted(self, s: *u8, pos_ptr: *i64, line_no: i64) -> *u8 ! diag::CompilerError:
+            var idx = *pos_ptr
+            while s[idx] == ' ' || s[idx] == '\t':
+                idx += 1
+            if s[idx] != '"':
+                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, "ferrum.proj", line_no, "expected string literal '\"...\"'")
+            idx += 1
+            var bb = alloc::ByteBuffer::create(self.allocator, 128)
+            while s[idx] != 0 && s[idx] != '"':
+                if s[idx] == '\\' && s[idx + 1] != 0:
+                    idx += 1
+                    val e = s[idx]
+                    if e == 'n':
+                        bb.writeByte(10)
+                    elif e == 'r':
+                        bb.writeByte(13)
+                    elif e == 't':
+                        bb.writeByte(9)
+                    elif e == '\\':
+                        bb.writeByte('\\')
+                    elif e == '"':
+                        bb.writeByte('"')
+                    else:
+                        bb.writeByte(e)
+                    idx += 1
+                else:
+                    bb.writeByte(s[idx])
+                    idx += 1
+            if s[idx] != '"':
+                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, "ferrum.proj", line_no, "unterminated string literal")
+            idx += 1
+            *pos_ptr = idx
+            return bb.asCString()
+
+        func parseI64(s: *u8, var idx: i64, line_no: i64) -> i64 ! diag::CompilerError:
+            while s[idx] == ' ' || s[idx] == '\t':
+                idx += 1
+            var neg = false
+            if s[idx] == '-':
+                neg = true
+                idx += 1
+            if s[idx] < '0' || s[idx] > '9':
+                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, "ferrum.proj", line_no, "expected integer")
+            var v: u64 = 0
+            while s[idx] >= '0' && s[idx] <= '9':
+                v = v * 10 + ((s[idx] - '0') cast u64)
+                idx += 1
+            return neg ? (((0 cast u64) - v) cast i64) : (v cast i64)
+
+        func parseKvValue(line: *u8, key: *u8) -> *u8:
+            val kl = str::length(key)
+            if !str::startsWith(line, key):
+                return null
+            var idx = kl
+            while line[idx] == ' ' || line[idx] == '\t':
+                idx += 1
+            if line[idx] != ':':
+                return null
+            idx += 1
+            while line[idx] == ' ' || line[idx] == '\t':
+                idx += 1
+            return &line[idx]
+
+        func parseArrowPair(self, val_s: *u8, line_no: i64, out_lhs: **u8, out_rhs: **u8) -> void ! diag::CompilerError:
+            var p = 0
+            val lhs = self.parseQuoted(val_s, &p, line_no)? escape
+            while val_s[p] == ' ' || val_s[p] == '\t':
+                p += 1
+            if val_s[p] != '=' || val_s[p + 1] != '>':
+                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, "ferrum.proj", line_no, "expected '=>' in file directive")
+            p += 2
+            val rhs = self.parseQuoted(val_s, &p, line_no)? escape
+            *out_lhs = lhs
+            *out_rhs = rhs
+            return
+
+        func loadManifest(self, path: *u8) -> *ProjectManifest ! diag::CompilerError:
+            val content = fs::readFileWith(self.allocator, path)? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: cannot find 'ferrum.proj' in current directory (run 'ferrum init' to create one)")
+            val src  = content.data
+            val flen = content.length
+
+            val lines = self.allocator.allocate(4096 * sizeof(ManifestLine)) cast *ManifestLine
+            var lcnt = 0
+            var idx = 0
+            var lno = 1
+            while idx < flen:
+                var col = 0
+                while idx < flen:
+                    val c = src[idx]
+                    if c == ' ':
+                        col += 1
+                        idx += 1
+                    elif c == '\t':
+                        col = (col + 4) & ~3
+                        idx += 1
+                    elif c == '\r':
+                        idx += 1
+                    else:
+                        break
+                val start = idx
+                while idx < flen && src[idx] != '\n':
+                    idx += 1
+                var raw_len = BuildSystem::trimRight(&src[start], idx - start)
+                var in_str = false
+                var ci = 0
+                while ci < raw_len:
+                    if src[start + ci] == '\\' && in_str && ci + 1 < raw_len:
+                        ci += 2
+                        continue
+                    if src[start + ci] == '"':
+                        in_str = !in_str
+                    elif !in_str && ((src[start + ci] == '/' && ci + 1 < raw_len && src[start + ci + 1] == '/') || src[start + ci] == '#'):
+                        raw_len = BuildSystem::trimRight(&src[start], ci)
+                        break
+                    ci += 1
+                if raw_len > 0:
+                    lines[lcnt].indent  = col
+                    lines[lcnt].text    = str::duplicateSliceWith(self.allocator, &src[start], raw_len)
+                    lines[lcnt].line_no = lno
+                    lcnt += 1
+                if idx < flen && src[idx] == '\n':
+                    idx += 1
+                    lno += 1
+
+            val proj = self.allocator.allocate(sizeof(ProjectManifest)) cast *ProjectManifest
+            mem::fillMemory(proj cast *u8, 0, sizeof(ProjectManifest))
+            proj.name = "app"
+
+            var path_tail: *ProjectPath = null
+            var tgt_tail: *ProjectTarget = null
+            var tst_tail: *ProjectTest = null
+
+            var li = 0
+            while li < lcnt:
+                val ln = &lines[li]
+                val txt = ln.text
+                if ln.indent != 0:
+                    escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, ln.line_no, "unexpected indentation at top level")
+
+                if str::startsWith(txt, "project "):
+                    var p = 8
+                    proj.name = self.parseQuoted(txt, &p, ln.line_no)? escape
+                    li += 1
+                    continue
+
+                if str::equals(txt, "paths:"):
+                    li += 1
+                    while li < lcnt && lines[li].indent > 0:
+                        val pp = self.allocator.allocate(sizeof(ProjectPath)) cast *ProjectPath
+                        var pt = lines[li].text
+                        if pt[0] == '"':
+                            var p = 0
+                            pt = self.parseQuoted(pt, &p, lines[li].line_no)? escape
+                        pp.dir  = pt
+                        pp.next = null
+                        if proj.paths == null:
+                            proj.paths = pp
+                        else:
+                            path_tail.next = pp
+                        path_tail = pp
+                        li += 1
+                    continue
+
+                if str::startsWith(txt, "target "):
+                    val tlen = str::length(txt)
+                    if tlen < 9 || txt[tlen - 1] != ':':
+                        escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, ln.line_no, "expected 'target <name>:'")
+                    val tname = str::duplicateSliceWith(self.allocator, &txt[7], BuildSystem::trimRight(&txt[7], tlen - 8))
+                    val tg = self.allocator.allocate(sizeof(ProjectTarget)) cast *ProjectTarget
+                    mem::fillMemory(tg cast *u8, 0, sizeof(ProjectTarget))
+                    tg.name = tname
+                    li += 1
+                    while li < lcnt && lines[li].indent > 0:
+                        val sub = &lines[li]
+                        val v_entry = BuildSystem::parseKvValue(sub.text, "entry")
+                        val v_out   = BuildSystem::parseKvValue(sub.text, "out")
+                        if v_entry != null:
+                            var p = 0
+                            tg.entry = self.parseQuoted(v_entry, &p, sub.line_no)? escape
+                        elif v_out != null:
+                            var p = 0
+                            tg.out_path = self.parseQuoted(v_out, &p, sub.line_no)? escape
+                        else:
+                            escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, sub.line_no, "unknown attribute in target section")
+                        li += 1
+                    if tg.entry == null || tg.out_path == null:
+                        escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, ln.line_no, "target requires 'entry' and 'out'")
+                    if proj.targets == null:
+                        proj.targets = tg
+                    else:
+                        tgt_tail.next = tg
+                    tgt_tail = tg
+                    continue
+
+                if str::equals(txt, "selfhost:"):
+                    proj.has_selfhost = true
+                    li += 1
+                    while li < lcnt && lines[li].indent > 0:
+                        val sub = &lines[li]
+                        val v_entry = BuildSystem::parseKvValue(sub.text, "entry")
+                        val v_out   = BuildSystem::parseKvValue(sub.text, "out")
+                        if v_entry != null:
+                            var p = 0
+                            proj.selfhost_entry = self.parseQuoted(v_entry, &p, sub.line_no)? escape
+                        elif v_out != null:
+                            var p = 0
+                            proj.selfhost_out = self.parseQuoted(v_out, &p, sub.line_no)? escape
+                        else:
+                            escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, sub.line_no, "unknown attribute in selfhost section")
+                        li += 1
+                    continue
+
+                if str::equals(txt, "tests:"):
+                    li += 1
+                    while li < lcnt && lines[li].indent > 0:
+                        val tln = &lines[li]
+                        val tind = tln.indent
+                        if !str::startsWith(tln.text, "test "):
+                            escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, tln.line_no, "expected 'test \"<name>\":' inside tests section")
+                        var p = 5
+                        val test_name = self.parseQuoted(tln.text, &p, tln.line_no)? escape
+                        val ts = self.allocator.allocate(sizeof(ProjectTest)) cast *ProjectTest
+                        mem::fillMemory(ts cast *u8, 0, sizeof(ProjectTest))
+                        ts.name = test_name
+                        var err_tail: *ExpectedError = null
+                        li += 1
+                        while li < lcnt && lines[li].indent > tind:
+                            val sub = &lines[li]
+                            val v_src = BuildSystem::parseKvValue(sub.text, "src")
+                            val v_ex  = BuildSystem::parseKvValue(sub.text, "exit")
+                            val v_out = BuildSystem::parseKvValue(sub.text, "stdout")
+                            val v_sha = BuildSystem::parseKvValue(sub.text, "stdout_sha256_of")
+                            val v_err = BuildSystem::parseKvValue(sub.text, "expect_error")
+                            val v_ir  = BuildSystem::parseKvValue(sub.text, "ir_roundtrip")
+                            val v_set = BuildSystem::parseKvValue(sub.text, "setup_file")
+                            val v_ef  = BuildSystem::parseKvValue(sub.text, "expect_file")
+                            if v_src != null:
+                                var q = 0
+                                ts.src = self.parseQuoted(v_src, &q, sub.line_no)? escape
+                            elif v_ex != null:
+                                ts.has_exit    = true
+                                ts.expect_exit = BuildSystem::parseI64(v_ex, 0, sub.line_no)? escape
+                            elif v_out != null:
+                                var q = 0
+                                ts.has_stdout    = true
+                                ts.expect_stdout = self.parseQuoted(v_out, &q, sub.line_no)? escape
+                            elif v_sha != null:
+                                var q = 0
+                                ts.stdout_sha256_of = self.parseQuoted(v_sha, &q, sub.line_no)? escape
+                            elif v_err != null:
+                                var q = 0
+                                val sub_err = self.parseQuoted(v_err, &q, sub.line_no)? escape
+                                val node = self.allocator.allocate(sizeof(ExpectedError)) cast *ExpectedError
+                                node.substring = sub_err
+                                node.next      = null
+                                if ts.expect_errors == null:
+                                    ts.expect_errors = node
+                                else:
+                                    err_tail.next = node
+                                err_tail = node
+                            elif v_ir != null:
+                                ts.ir_roundtrip = str::equals(v_ir, "true")
+                            elif v_set != null:
+                                self.parseArrowPair(v_set, sub.line_no, &ts.setup_file_path, &ts.setup_file_body)? escape
+                            elif v_ef != null:
+                                self.parseArrowPair(v_ef, sub.line_no, &ts.expect_file_path, &ts.expect_file_body)? escape
+                            else:
+                                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, sub.line_no, "unknown attribute in test block")
+                            li += 1
+                        if ts.src == null:
+                            escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, tln.line_no, "test block requires 'src'")
+                        if proj.tests == null:
+                            proj.tests = ts
+                        else:
+                            tst_tail.next = ts
+                        tst_tail = ts
+                    continue
+
+                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, ln.line_no, "unknown section in ferrum.proj")
+            return proj
+
+        func findTarget(proj: *ProjectManifest, name: *u8) -> *ProjectTarget:
+            if name == null:
+                return proj.targets
+            var t = proj.targets
+            while t != null:
+                if str::equals(t.name, name):
+                    return t
+                t = t.next
+            return null
+
+        func computeInputsMtime(proj: *ProjectManifest, entry: *u8) -> u64:
+            g_walk_max_mtime = fs::fileModifiedTime("ferrum.proj")
+            val entry_mt = fs::fileModifiedTime(entry)
+            if entry_mt > g_walk_max_mtime:
+                g_walk_max_mtime = entry_mt
+            var p = proj.paths
+            while p != null:
+                if fs::directoryExists(p.dir):
+                    fs::walkDirectory(p.dir, onWalkMtimeEntry)
+                p = p.next
+            return g_walk_max_mtime
+
+        func buildTarget(self, proj: *ProjectManifest, tg: *ProjectTarget, force: bool) -> i64:
+            val out_dir = fs::pathDirectoryName(tg.out_path)
+            if !str::equals(out_dir, "."):
+                fs::createDirectoryRecursive(out_dir)
+            fs::createDirectoryRecursive("build")
+
+            if !force:
+                val out_mt = fs::fileModifiedTime(tg.out_path)
+                val in_mt  = BuildSystem::computeInputsMtime(proj, tg.entry)
+                if out_mt > 0 && out_mt >= in_mt:
+                    io::print("[UP-TO-DATE] ")
+                    io::printLine(tg.out_path)
+                    return 0
+
+            val stage_out = str::concat(tg.out_path, ".new")
+            val cmd = self.buildCompileCommand(self.selfExecutablePath(), tg.entry, stage_out, proj, null)
+            val rc = proc::runProcess(cmd)
+            if rc != 0:
+                fs::deleteFile(stage_out)
+                io::printError("[FAIL] build target '")
+                io::printError(tg.name)
+                io::printErrorLine("' failed")
+                return rc
+
+            if !fs::replaceFileAtomic(stage_out, tg.out_path):
+                io::printErrorLine("[FAIL] failed to update output binary")
+                return 1
+
+            val out_content = fs::readFile(tg.out_path) catch _ => fs::FileContent { data: null, length: 0 }
+            io::print("[BUILT] ")
+            io::print(tg.out_path)
+            io::print(" (")
+            io::printI64(out_content.length)
+            io::printLine(" B)")
+            return 0
+
+        func runCommandBuild(self, cmd_ptr: **u8) -> i64:
+            var target_name: *u8 = null
+            var force = false
+            while true:
+                val a = nextCliArg(self.allocator, cmd_ptr)
+                if a == null:
+                    break
+                if str::equals(a, "--force") || str::equals(a, "-f"):
+                    force = true
+                elif target_name == null:
+                    target_name = a
+                else:
+                    io::printErrorLine("Usage: ferrum build [target] [--force]")
+                    return 1
+            val proj = self.loadManifest("ferrum.proj") catch error:
+                error.printToStderr()
+                return 1
+            val tg = BuildSystem::findTarget(proj, target_name)
+            if tg == null:
+                io::printErrorLine("ferrum build: target not found in ferrum.proj")
+                return 1
+            return self.buildTarget(proj, tg, force)
+
+        func runCommandRun(self, cmd_ptr: **u8) -> i64:
+            var target_name: *u8 = null
+            var pass_bb = alloc::ByteBuffer::create(self.allocator, 256)
+            var after_sep = false
+            while true:
+                val a = nextCliArg(self.allocator, cmd_ptr)
+                if a == null:
+                    break
+                if !after_sep && str::equals(a, "--"):
+                    after_sep = true
+                    continue
+                if after_sep:
+                    pass_bb.writeCString(" ")
+                    pass_bb.writeCString(self.quoteArg(a))
+                elif target_name == null:
+                    target_name = a
+                else:
+                    pass_bb.writeCString(" ")
+                    pass_bb.writeCString(self.quoteArg(a))
+
+            val proj = self.loadManifest("ferrum.proj") catch error:
+                error.printToStderr()
+                return 1
+            val tg = BuildSystem::findTarget(proj, target_name)
+            if tg == null:
+                io::printErrorLine("ferrum run: target not found in ferrum.proj")
+                return 1
+            val brc = self.buildTarget(proj, tg, false)
+            if brc != 0:
+                return brc
+
+            val run_cmd = str::concat(self.quoteArg(tg.out_path), pass_bb.asCString())
+            return proc::runProcess(run_cmd)
+
+        func runSelfhostVerification(self, proj: *ProjectManifest) -> i64:
+            var entry = proj.selfhost_entry
+            var out_p = proj.selfhost_out
+            if !proj.has_selfhost:
+                if proj.targets == null:
+                    io::printErrorLine("ferrum selfhost: missing 'selfhost:' or 'target' in ferrum.proj")
+                    return 1
+                entry = proj.targets.entry
+                out_p = proj.targets.out_path
+
+            fs::createDirectoryRecursive("build")
+            val out_dir = fs::pathDirectoryName(out_p)
+            if !str::equals(out_dir, "."):
+                fs::createDirectoryRecursive(out_dir)
+
+            val gen1 = "build\\ferrum_gen1.exe"
+            val gen2 = "build\\ferrum_gen2.exe"
+
+            io::printLine("=== [Self-Host] gen1 ===")
+            val cmd1 = self.buildCompileCommand(self.selfExecutablePath(), entry, gen1, proj, null)
+            if proc::runProcess(cmd1) != 0:
+                io::printErrorLine("[FAIL] Self-host gen1 compilation failed")
+                return 1
+
+            io::printLine("=== [Self-Host] gen2 ===")
+            val cmd2 = self.buildCompileCommand(gen1, entry, gen2, proj, null)
+            if proc::runProcess(cmd2) != 0:
+                io::printErrorLine("[FAIL] Self-host gen2 compilation failed")
+                return 1
+
+            val h1 = hash::sha256File(gen1) catch _ => null
+            val h2 = hash::sha256File(gen2) catch _ => null
+            if h1 == null || h2 == null || !str::equals(h1, h2):
+                io::printError("[FAIL] Fixed-point mismatch! gen1=")
+                io::printError(h1 != null ? h1 : "<null>")
+                io::printError(" vs gen2=")
+                io::printErrorLine(h2 != null ? h2 : "<null>")
+                return 1
+
+            val self_fir = "build\\ferrum_self.fir"
+            val self_fe  = "build\\ferrum_self_fe.exe"
+            val self_ir  = "build\\ferrum_self_fir.exe"
+            val cmd_ir1 = self.buildCompileCommand(gen2, entry, self_fe, proj, self_fir)
+            if proc::runProcess(cmd_ir1) != 0:
+                io::printErrorLine("[FAIL] Self-host --dump-ir failed")
+                return 1
+            val cmd_ir2 = self.buildCompileCommand(gen2, self_fir, self_ir, null, null)
+            if proc::runProcess(cmd_ir2) != 0:
+                io::printErrorLine("[FAIL] Self-host standalone .fir compilation failed")
+                return 1
+            val h_fe = hash::sha256File(self_fe) catch _ => null
+            val h_ir = hash::sha256File(self_ir) catch _ => null
+            if h_fe == null || h_ir == null || !str::equals(h_fe, h_ir) || !str::equals(h_fe, h2):
+                io::printErrorLine("[FAIL] Self-host .fir roundtrip SHA-256 mismatch!")
+                return 1
+
+            val stage = str::concat(out_p, ".new")
+            if !fs::copyFile(gen2, stage) || !fs::replaceFileAtomic(stage, out_p):
+                io::printErrorLine("[FAIL] Could not update self-hosted compiler binary")
+                return 1
+
+            val out_content = fs::readFile(out_p) catch _ => fs::FileContent { data: null, length: 0 }
+            io::print("[PASS] Fixed-point self-hosting: sha256(gen1) == sha256(gen2) (")
+            io::print(str::duplicateSlice(h2, 16))
+            io::print("..., ")
+            io::printI64(out_content.length)
+            io::printLine(" B)")
+            io::printLine("[PASS] Self-host --dump-ir + standalone .fir compile (bit-exact SHA-256)")
+            return 0
+
+        func runCommandSelfhost(self) -> i64:
+            val proj = self.loadManifest("ferrum.proj") catch error:
+                error.printToStderr()
+                return 1
+            return self.runSelfhostVerification(proj)
+
+        func runCommandTest(self, cmd_ptr: **u8) -> i64:
+            var no_selfhost = false
+            while true:
+                val a = nextCliArg(self.allocator, cmd_ptr)
+                if a == null:
+                    break
+                if str::equals(a, "--no-selfhost"):
+                    no_selfhost = true
+                else:
+                    io::printErrorLine("Usage: ferrum test [--no-selfhost]")
+                    return 1
+
+            val proj = self.loadManifest("ferrum.proj") catch error:
+                error.printToStderr()
+                return 1
+            fs::createDirectoryRecursive("build")
+
+            var total = 0
+            var passed = 0
+            var compiler_bin = self.selfExecutablePath()
+
+            if proj.has_selfhost && !no_selfhost:
+                total += 2
+                if self.runSelfhostVerification(proj) != 0:
+                    return 1
+                passed += 2
+                compiler_bin = proj.selfhost_out
+
+            var ts = proj.tests
+            while ts != null:
+                total += 1
+                if ts.setup_file_path != null:
+                    val sdir = fs::pathDirectoryName(ts.setup_file_path)
+                    if !str::equals(sdir, "."):
+                        fs::createDirectoryRecursive(sdir)
+                    fs::writeFile(ts.setup_file_path, ts.setup_file_body, str::length(ts.setup_file_body)) catch _:
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(": cannot write setup_file")
+                        return 1
+
+                if ts.expect_errors != null:
+                    val err_exe = "build\\test_err.exe"
+                    val cmd = self.buildCompileCommand(compiler_bin, ts.src, err_exe, proj, null)
+                    var cap = alloc::ByteBuffer::create(self.allocator, 256)
+                    val rc = proc::runProcessCapture(cmd, &cap)
+                    val out_s = str::trimTrailingLineEndings(cap.asCString())
+                    if rc == 0:
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(": expected compile error, but succeeded")
+                        return 1
+                    var exp_e = ts.expect_errors
+                    while exp_e != null:
+                        if !str::contains(out_s, exp_e.substring):
+                            io::printError("[FAIL] "); io::printError(ts.name); io::printError(": error '")
+                            io::printError(out_s); io::printError("' did not contain '"); io::printError(exp_e.substring); io::printErrorLine("'")
+                            return 1
+                        exp_e = exp_e.next
+                    io::print("[PASS] "); io::print(ts.name); io::print(" rejected ("); io::print(out_s); io::printLine(")")
+                    passed += 1
+                    ts = ts.next
+                    continue
+
+                val out_exe = str::concat("build\\test_", str::concat(ts.name, ".exe"))
+                val ir_path = ts.ir_roundtrip ? str::concat("build\\test_", str::concat(ts.name, ".fir")) : null
+                val is_fir_in = str::endsWith(ts.src, ".fir")
+                val cmd = self.buildCompileCommand(compiler_bin, ts.src, out_exe, is_fir_in ? null : proj, ir_path)
+                if proc::runProcess(cmd) != 0:
+                    io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(": compilation failed")
+                    return 1
+
+                var cap = alloc::ByteBuffer::create(self.allocator, 256)
+                val rc = proc::runProcessCapture(self.quoteArg(out_exe), &cap)
+                val got_out = str::trimTrailingLineEndings(cap.asCString())
+
+                if ts.has_exit && rc != ts.expect_exit:
+                    io::printError("[FAIL] "); io::printError(ts.name); io::printError(": expected exit ")
+                    io::printErrorI64(ts.expect_exit); io::printError(", got "); io::printErrorI64(rc); io::printErrorLine("")
+                    return 1
+                if ts.has_stdout && !str::equals(got_out, ts.expect_stdout):
+                    io::printError("[FAIL] "); io::printError(ts.name); io::printError(": expected stdout '")
+                    io::printError(ts.expect_stdout); io::printError("', got '"); io::printError(got_out); io::printErrorLine("'")
+                    return 1
+                if ts.stdout_sha256_of != null:
+                    val exp_h = hash::sha256File(ts.stdout_sha256_of) catch _ => null
+                    if exp_h == null || !str::equals(got_out, exp_h):
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printError(": SHA-256 mismatch expected '")
+                        io::printError(exp_h != null ? exp_h : "<null>"); io::printError("', got '"); io::printError(got_out); io::printErrorLine("'")
+                        return 1
+                if ts.expect_file_path != null:
+                    val fc = fs::readFile(ts.expect_file_path) catch _ => fs::FileContent { data: null, length: 0 }
+                    if fc.data == null || !str::equals(fc.data, ts.expect_file_body):
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(": expect_file mismatch")
+                        return 1
+
+                io::print("[PASS] "); io::print(ts.name)
+                if ts.has_exit:
+                    io::print(" (exit="); io::printI64(rc); io::print(")")
+                io::printLine("")
+                passed += 1
+
+                if ts.ir_roundtrip:
+                    total += 1
+                    val ir_exe = str::concat("build\\test_", str::concat(ts.name, "_ir.exe"))
+                    val cmd_ir = self.buildCompileCommand(compiler_bin, ir_path, ir_exe, null, null)
+                    if proc::runProcess(cmd_ir) != 0:
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(" .fir compile failed")
+                        return 1
+                    val h_fe = hash::sha256File(out_exe) catch _ => null
+                    val h_ir = hash::sha256File(ir_exe) catch _ => null
+                    if h_fe == null || h_ir == null || !str::equals(h_fe, h_ir):
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(" .fir roundtrip SHA-256 mismatch")
+                        return 1
+                    var cap_ir = alloc::ByteBuffer::create(self.allocator, 256)
+                    val rc_ir = proc::runProcessCapture(self.quoteArg(ir_exe), &cap_ir)
+                    if ts.has_exit && rc_ir != ts.expect_exit:
+                        io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(" .fir exit code mismatch")
+                        return 1
+                    io::print("[PASS] "); io::print(ts.name); io::printLine(" (.fir bit-exact roundtrip)")
+                    passed += 1
+
+                ts = ts.next
+
+            io::print("\nAll Ferrum tests passed (")
+            io::printI64(passed)
+            io::print("/")
+            io::printI64(total)
+            io::printLine(")!")
+            return 0
+
+        func runCommandClean(self) -> i64:
+            if !fs::directoryExists("build"):
+                io::printLine("build/ already clean.")
+                return 0
+            val self_p = self.selfExecutablePath()
+            val keep_self = str::contains(self_p, "\\build\\") || str::contains(self_p, "/build/")
+            val find_data = self.allocator.allocate(320)
+            val h = win::FindFirstFileA("build\\*", find_data)
+            if (h cast i64) != -1:
+                while true:
+                    val attrs = *(find_data cast *u32)
+                    val name = &find_data[44]
+                    if !str::equals(name, ".") && !str::equals(name, ".."):
+                        val full = fs::pathJoin("build", name)
+                        if (attrs & win::FILE_ATTRIBUTE_DIRECTORY) != 0:
+                            fs::removeDirectoryRecursive(full)
+                        elif !(keep_self && str::equalsIgnoreCase(name, "ferrum.exe")):
+                            fs::deleteFile(full)
+                    if win::FindNextFileA(h, find_data) == 0:
+                        break
+                win::FindClose(h)
+            if !keep_self:
+                win::RemoveDirectoryA("build")
+                io::printLine("Cleaned build/.")
+            else:
+                io::printLine("Cleaned build/ artifacts (kept active build\\ferrum.exe).")
+            return 0
+
+        func runCommandInit(self, cmd_ptr: **u8) -> i64:
+            val arg_name = nextCliArg(self.allocator, cmd_ptr)
+            val pname = arg_name != null ? arg_name : "app"
+            fs::createDirectoryRecursive("src")
+
+            if !fs::fileExists("ferrum.proj"):
+                var bb = alloc::ByteBuffer::create(self.allocator, 512)
+                bb.writeCString("project \""); bb.writeCString(pname); bb.writeCString("\"\n\n")
+                bb.writeCString("paths:\n    src\n\n")
+                bb.writeCString("target app:\n    entry: \"src/Main.fe\"\n    out: \"build/")
+                bb.writeCString(pname); bb.writeCString(".exe\"\n\n")
+                bb.writeCString("tests:\n    test \"smoke\":\n        src: \"src/Main.fe\"\n        exit: 0\n")
+                fs::writeFile("ferrum.proj", bb.data(), bb.length()) catch _ => io::panic("cannot write ferrum.proj")
+                io::printLine("Created ferrum.proj")
+
+            if !fs::fileExists("src\\Main.fe"):
+                val hello = "import std::io\n\nfunc main() -> i64:\n    io::printLine(\"Hello from Ferrum!\")\n    return 0\n"
+                fs::writeFile("src\\Main.fe", hello, str::length(hello)) catch _ => io::panic("cannot write src\\Main.fe")
+                io::printLine("Created src\\Main.fe")
+            return 0

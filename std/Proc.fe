@@ -1,0 +1,76 @@
+module std::proc
+
+import std::win
+import std::mem
+import std::alloc
+import std::str
+
+pub func runProcess(command_line: *u8) -> i64:
+    val mutable_command = str::duplicate(command_line)
+    val startup_info = mem::arenaAlloc(104)
+    val process_info = mem::arenaAlloc(24)
+    mem::fillMemory(startup_info, 0, 104)
+    mem::fillMemory(process_info, 0, 24)
+    *(startup_info cast *u32) = 104
+
+    val created = win::CreateProcessA(null, mutable_command, null, null, 0, 0, null, null, startup_info, process_info)
+    if created == 0:
+        return -1
+
+    val process_handle = *(process_info cast **u8)
+    val thread_handle  = *(&process_info[8] cast **u8)
+    win::WaitForSingleObject(process_handle, win::INFINITE)
+    var exit_code: u32 = 0
+    win::GetExitCodeProcess(process_handle, &exit_code)
+    win::CloseHandle(thread_handle)
+    win::CloseHandle(process_handle)
+    return exit_code cast i64
+
+pub func runProcessCapture(command_line: *u8, output_buffer: *alloc::ByteBuffer) -> i64:
+    // SECURITY_ATTRIBUTES (24 B): nLength at 0, bInheritHandle at 16.
+    val security_attributes = mem::arenaAlloc(24)
+    mem::fillMemory(security_attributes, 0, 24)
+    *(security_attributes cast *u32) = 24
+    *(&security_attributes[16] cast *u32) = 1
+
+    var read_handle: *u8 = null
+    var write_handle: *u8 = null
+    if win::CreatePipe(&read_handle, &write_handle, security_attributes, 0) == 0:
+        return -1
+    win::SetHandleInformation(read_handle, win::HANDLE_FLAG_INHERIT, 0)
+
+    // STARTUPINFOA (104 B): cb at 0, dwFlags at 60, hStdInput/Output/Error at 80/88/96.
+    val startup_info = mem::arenaAlloc(104)
+    val process_info = mem::arenaAlloc(24)
+    mem::fillMemory(startup_info, 0, 104)
+    mem::fillMemory(process_info, 0, 24)
+    *(startup_info cast *u32) = 104
+    *(&startup_info[60] cast *u32) = win::STARTF_USESTDHANDLES
+    *(&startup_info[80] cast **u8) = win::GetStdHandle(win::STD_INPUT_HANDLE)
+    *(&startup_info[88] cast **u8) = write_handle
+    *(&startup_info[96] cast **u8) = write_handle
+
+    val mutable_command = str::duplicate(command_line)
+    val created = win::CreateProcessA(null, mutable_command, null, null, 1, 0, null, null, startup_info, process_info)
+    win::CloseHandle(write_handle)
+    if created == 0:
+        win::CloseHandle(read_handle)
+        return -1
+
+    var chunk: [u8; 1024]
+    while true:
+        var bytes_read: u32 = 0
+        val read_ok = win::ReadFile(read_handle, chunk cast *u8, 1024, &bytes_read, null)
+        if read_ok == 0 || bytes_read == 0:
+            break
+        output_buffer.writeBytes(chunk cast *u8, bytes_read cast i64)
+    win::CloseHandle(read_handle)
+
+    val process_handle = *(process_info cast **u8)
+    val thread_handle  = *(&process_info[8] cast **u8)
+    win::WaitForSingleObject(process_handle, win::INFINITE)
+    var exit_code: u32 = 0
+    win::GetExitCodeProcess(process_handle, &exit_code)
+    win::CloseHandle(thread_handle)
+    win::CloseHandle(process_handle)
+    return exit_code cast i64

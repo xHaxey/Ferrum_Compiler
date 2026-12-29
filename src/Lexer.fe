@@ -1,0 +1,638 @@
+module compiler::lexer
+
+import std::alloc
+import std::str
+import std::fs
+import compiler::diagnostics as diag
+
+pub const MAX_TOKENS: i64 = 131072
+const MAX_STRING_BYTES: i64 = 4096
+const MAX_INCLUDE_DEPTH: i64 = 32
+const MAX_INDENT_DEPTH: i64 = 64
+
+pub enum TokenKind:
+    EOF
+    NEWLINE
+    INDENT
+    DEDENT
+    IDENT
+    INT
+    STRING
+    MODULE
+    IMPORT
+    USE
+    PUB
+    FUNC
+    FN
+    VAL
+    VAR
+    GLOBAL
+    CONST
+    STRUCT
+    OBJECT
+    INTERFACE
+    IMPLEMENTS
+    EXTENDS
+    PUBLIC
+    PRIVATE
+    OVERRIDE
+    SELF_KW
+    ENUM
+    EXTERN
+    IF
+    ELIF
+    ELSE
+    MATCH
+    WHILE
+    FOR
+    IN
+    BREAK
+    CONTINUE
+    RETURN
+    ESCAPE
+    CATCH
+    TRUE
+    FALSE
+    NULL
+    AS
+    CAST
+    SIZEOF
+    I64
+    U64
+    U32
+    U16
+    U8
+    BOOL
+    VOID
+    LPAREN
+    RPAREN
+    LBRACE
+    RBRACE
+    LBRACK
+    RBRACK
+    COMMA
+    DOT
+    DOT_DOT
+    DOT_DOT_EQ
+    COLON
+    SEMI
+    QUESTION
+    COLON_COLON
+    ARROW
+    FAT_ARROW
+    PIPE_GT
+    ASSIGN
+    PLUS_EQ
+    MINUS_EQ
+    STAR_EQ
+    SLASH_EQ
+    PERCENT_EQ
+    AMP_EQ
+    PIPE_EQ
+    CARET_EQ
+    SHL_EQ
+    SHR_EQ
+    PLUS
+    MINUS
+    STAR
+    SLASH
+    PERCENT
+    AMP
+    PIPE
+    CARET
+    TILDE
+    BANG
+    EQ
+    NE
+    LT
+    LE
+    GT
+    GE
+    AND
+    OR
+    SHL
+    SHR
+
+pub enum TokenData:
+    NONE
+    NUM(i64)
+    TEXT(*u8, i64)
+
+pub struct Token:
+    kind: TokenKind
+    data: TokenData
+    file_path: *u8
+    line: i64
+
+pub func tokenText(token: *Token) -> *u8:
+    return match token.data:
+        TokenData::TEXT(ptr, _) => ptr
+        _                       => null
+
+pub func tokenStringLength(token: *Token) -> i64:
+    return match token.data:
+        TokenData::TEXT(_, len) => len
+        _                       => 0
+
+pub func tokenNumber(token: *Token) -> i64:
+    return match token.data:
+        TokenData::NUM(value) => value
+        _                     => 0
+
+pub object Lexer:
+    public:
+        tokens: *Token
+        token_count: i64
+
+        func create(allocator: alloc::IAllocator, diagnostics: *diag::DiagnosticBag) -> Lexer:
+            return Lexer {
+                tokens: allocator.allocate(MAX_TOKENS * sizeof(Token)) cast *Token,
+                token_count: 0,
+                allocator: allocator,
+                diagnostics: diagnostics,
+                include_depth: 0,
+                string_scratch: allocator.allocate(MAX_STRING_BYTES)
+            }
+
+        func reset(var self):
+            self.token_count   = 0
+            self.include_depth = 0
+
+        func tokenizeFile(var self, path: *u8) -> void ! diag::CompilerError:
+            self.reset()
+            self.lexFileRecursive(path)? escape
+            self.emitSimple(TokenKind::EOF, null, 0)
+            return
+
+    private:
+        allocator: alloc::IAllocator
+        diagnostics: *diag::DiagnosticBag
+        include_depth: i64
+        string_scratch: *u8
+
+        func emitData(var self, kind: TokenKind, data: TokenData, file_path: *u8, line: i64):
+            if self.token_count >= MAX_TOKENS:
+                self.diagnostics.reportError(diag::ErrorPhase::LEXER, file_path, line, "token buffer limit exceeded")
+                return
+            val tok = &self.tokens[self.token_count]
+            self.token_count += 1
+            tok.kind      = kind
+            tok.data      = data
+            tok.file_path = file_path
+            tok.line      = line
+
+        func emitSimple(var self, kind: TokenKind, file_path: *u8, line: i64) =
+            self.emitData(kind, TokenData::NONE, file_path, line)
+
+        func isAlpha(ch: u8) -> bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+        func isDigit(ch: u8) -> bool = ch >= '0' && ch <= '9'
+
+        func decodeEscape(ch: u8) -> u8:
+            return match ch:
+                'n'  => 10
+                'r'  => 13
+                't'  => 9
+                '0'  => 0
+                '\\' => '\\'
+                '"'  => '"'
+                '\'' => '\''
+                _    => ch
+
+        func lookupKeyword(text: *u8) -> TokenKind:
+            if str::equals(text, "module"):
+                return TokenKind::MODULE
+            if str::equals(text, "import"):
+                return TokenKind::IMPORT
+            if str::equals(text, "use"):
+                return TokenKind::USE
+            if str::equals(text, "pub"):
+                return TokenKind::PUB
+            if str::equals(text, "func"):
+                return TokenKind::FUNC
+            if str::equals(text, "fn"):
+                return TokenKind::FN
+            if str::equals(text, "val"):
+                return TokenKind::VAL
+            if str::equals(text, "var"):
+                return TokenKind::VAR
+            if str::equals(text, "global"):
+                return TokenKind::GLOBAL
+            if str::equals(text, "const"):
+                return TokenKind::CONST
+            if str::equals(text, "struct"):
+                return TokenKind::STRUCT
+            if str::equals(text, "object"):
+                return TokenKind::OBJECT
+            if str::equals(text, "interface"):
+                return TokenKind::INTERFACE
+            if str::equals(text, "implements"):
+                return TokenKind::IMPLEMENTS
+            if str::equals(text, "extends"):
+                return TokenKind::EXTENDS
+            if str::equals(text, "public"):
+                return TokenKind::PUBLIC
+            if str::equals(text, "private"):
+                return TokenKind::PRIVATE
+            if str::equals(text, "override"):
+                return TokenKind::OVERRIDE
+            if str::equals(text, "self"):
+                return TokenKind::SELF_KW
+            if str::equals(text, "enum"):
+                return TokenKind::ENUM
+            if str::equals(text, "extern"):
+                return TokenKind::EXTERN
+            if str::equals(text, "if"):
+                return TokenKind::IF
+            if str::equals(text, "elif"):
+                return TokenKind::ELIF
+            if str::equals(text, "else"):
+                return TokenKind::ELSE
+            if str::equals(text, "match"):
+                return TokenKind::MATCH
+            if str::equals(text, "while"):
+                return TokenKind::WHILE
+            if str::equals(text, "for"):
+                return TokenKind::FOR
+            if str::equals(text, "in"):
+                return TokenKind::IN
+            if str::equals(text, "break"):
+                return TokenKind::BREAK
+            if str::equals(text, "continue"):
+                return TokenKind::CONTINUE
+            if str::equals(text, "return"):
+                return TokenKind::RETURN
+            if str::equals(text, "escape"):
+                return TokenKind::ESCAPE
+            if str::equals(text, "catch"):
+                return TokenKind::CATCH
+            if str::equals(text, "true"):
+                return TokenKind::TRUE
+            if str::equals(text, "false"):
+                return TokenKind::FALSE
+            if str::equals(text, "null"):
+                return TokenKind::NULL
+            if str::equals(text, "as"):
+                return TokenKind::AS
+            if str::equals(text, "cast"):
+                return TokenKind::CAST
+            if str::equals(text, "sizeof"):
+                return TokenKind::SIZEOF
+            if str::equals(text, "i64"):
+                return TokenKind::I64
+            if str::equals(text, "u64"):
+                return TokenKind::U64
+            if str::equals(text, "u32"):
+                return TokenKind::U32
+            if str::equals(text, "u16"):
+                return TokenKind::U16
+            if str::equals(text, "u8"):
+                return TokenKind::U8
+            if str::equals(text, "bool"):
+                return TokenKind::BOOL
+            if str::equals(text, "void"):
+                return TokenKind::VOID
+            return TokenKind::IDENT
+
+        func skipBlockComment(var self, source: *u8, var pos: i64, line_ptr: *i64, path: *u8) -> i64:
+            val start_line = *line_ptr
+            var depth = 1
+            pos += 2
+            while source[pos] != 0 && depth > 0:
+                if source[pos] == '/' && source[pos + 1] == '*':
+                    depth += 1
+                    pos += 2
+                elif source[pos] == '*' && source[pos + 1] == '/':
+                    depth -= 1
+                    pos += 2
+                else:
+                    if source[pos] == '\n':
+                        *line_ptr += 1
+                    pos += 1
+            if depth != 0:
+                self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, start_line, "unterminated block comment '/*'")
+            return pos
+
+        func joinRelativeInclude(var self, base_file: *u8, relative: *u8) -> *u8:
+            val dir = fs::pathDirectoryName(base_file)
+            return fs::pathJoin(dir, relative)
+
+        func lexFileRecursive(var self, path: *u8) -> void ! diag::CompilerError:
+            if self.include_depth >= MAX_INCLUDE_DEPTH:
+                self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, 1, "include depth limit exceeded")
+                escape diag::CompilerError::create(diag::ErrorPhase::LEXER, path, 1, "include depth limit exceeded")
+            self.include_depth += 1
+
+            val content = fs::readFileWith(self.allocator, path)? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IO, str::concat("ferrum: cannot open file: ", path))
+            val source = content.data
+
+            var indent_stack: [i64; 64]
+            var indent_top = 0
+            indent_stack[0] = 0
+
+            var pos = 0
+            var line = 1
+            var paren_depth = 0
+            var at_line_start = true
+            var line_has_token = false
+
+            while true:
+                if at_line_start && paren_depth == 0:
+                    var column = 0
+                    while true:
+                        val ch = source[pos]
+                        if ch == ' ':
+                            column += 1
+                            pos += 1
+                        elif ch == '\t':
+                            column = (column + 4) & ~3
+                            pos += 1
+                        elif ch == '\r':
+                            pos += 1
+                        else:
+                            break
+
+                    val first_ch = source[pos]
+                    if first_ch == 0:
+                        break
+                    if first_ch == '\n':
+                        pos += 1
+                        line += 1
+                        continue
+                    if first_ch == '/' && source[pos + 1] == '/':
+                        pos += 2
+                        while source[pos] != 0 && source[pos] != '\n':
+                            pos += 1
+                        continue
+                    if first_ch == '/' && source[pos + 1] == '*':
+                        while source[pos] == '/' && source[pos + 1] == '*':
+                            pos = self.skipBlockComment(source, pos, &line, path)
+                            while source[pos] == ' ' || source[pos] == '\t' || source[pos] == '\r':
+                                pos += 1
+                        if source[pos] == '\n' || source[pos] == 0 || (source[pos] == '/' && source[pos + 1] == '/'):
+                            continue
+
+                    at_line_start = false
+
+                    if (column == 0 && indent_top == 0 && source[pos] == 'i' && source[pos + 1] == 'n' &&
+                        source[pos + 2] == 'c' && source[pos + 3] == 'l' && source[pos + 4] == 'u' &&
+                        source[pos + 5] == 'd' && source[pos + 6] == 'e' &&
+                        !(Lexer::isAlpha(source[pos + 7]) || Lexer::isDigit(source[pos + 7]))):
+                        pos += 7
+                        while source[pos] == ' ' || source[pos] == '\t':
+                            pos += 1
+                        if source[pos] != '"':
+                            self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "include expects string literal path")
+                            while source[pos] != 0 && source[pos] != '\n':
+                                pos += 1
+                            continue
+                        pos += 1
+                        val inc_start = pos
+                        while source[pos] != 0 && source[pos] != '"' && source[pos] != '\n':
+                            pos += 1
+                        if source[pos] != '"':
+                            self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "unterminated include path")
+                            continue
+                        val rel = str::duplicateSliceWith(self.allocator, &source[inc_start], pos - inc_start)
+                        pos += 1
+                        self.lexFileRecursive(self.joinRelativeInclude(path, rel))? escape
+                        continue
+
+                    val current_indent = indent_stack[indent_top]
+                    if column > current_indent:
+                        if indent_top + 1 >= MAX_INDENT_DEPTH:
+                            self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "indentation nesting limit exceeded")
+                        else:
+                            indent_top += 1
+                            indent_stack[indent_top] = column
+                            self.emitData(TokenKind::INDENT, TokenData::NUM(column), path, line)
+                    elif column < current_indent:
+                        while indent_top > 0 && column < indent_stack[indent_top]:
+                            indent_top -= 1
+                            self.emitData(TokenKind::DEDENT, TokenData::NUM(column), path, line)
+                        if column != indent_stack[indent_top]:
+                            self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "inconsistent indentation (does not match any outer block)")
+
+                val ch = source[pos]
+                if ch == 0:
+                    break
+                if ch == ' ' || ch == '\t' || ch == '\r':
+                    pos += 1
+                    continue
+                if ch == '\n':
+                    pos += 1
+                    line += 1
+                    if paren_depth == 0:
+                        if line_has_token:
+                            self.emitSimple(TokenKind::NEWLINE, path, line - 1)
+                            line_has_token = false
+                        at_line_start = true
+                    continue
+                if ch == '/' && source[pos + 1] == '/':
+                    pos += 2
+                    while source[pos] != 0 && source[pos] != '\n':
+                        pos += 1
+                    continue
+                if ch == '/' && source[pos + 1] == '*':
+                    pos = self.skipBlockComment(source, pos, &line, path)
+                    continue
+
+                line_has_token = true
+
+                if ch == '"':
+                    pos += 1
+                    var str_len = 0
+                    var unterminated = false
+                    while source[pos] != 0 && source[pos] != '"':
+                        if source[pos] == '\n':
+                            unterminated = true
+                            break
+                        if source[pos] == '\\':
+                            pos += 1
+                            if source[pos] == 0:
+                                unterminated = true
+                                break
+                            self.string_scratch[str_len] = Lexer::decodeEscape(source[pos])
+                            str_len += 1
+                            pos += 1
+                        else:
+                            self.string_scratch[str_len] = source[pos]
+                            str_len += 1
+                            pos += 1
+                    if unterminated || source[pos] != '"':
+                        self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "unterminated string literal")
+                        continue
+                    pos += 1
+                    val copied = str::duplicateSliceWith(self.allocator, self.string_scratch, str_len)
+                    self.emitData(TokenKind::STRING, TokenData::TEXT(copied, str_len), path, line)
+                    continue
+
+                if ch == '\'':
+                    pos += 1
+                    var char_val: u8 = 0
+                    if source[pos] == '\\':
+                        pos += 1
+                        if source[pos] != 0:
+                            char_val = Lexer::decodeEscape(source[pos])
+                            pos += 1
+                    elif source[pos] != 0:
+                        char_val = source[pos]
+                        pos += 1
+                    if source[pos] != '\'':
+                        self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "unterminated char literal")
+                        while source[pos] != 0 && source[pos] != '\n' && source[pos] != '\'':
+                            pos += 1
+                        if source[pos] == '\'':
+                            pos += 1
+                        continue
+                    pos += 1
+                    self.emitData(TokenKind::INT, TokenData::NUM(char_val cast i64), path, line)
+                    continue
+
+                if Lexer::isDigit(ch):
+                    var value: i64 = 0
+                    if ch == '0' && (source[pos + 1] == 'x' || source[pos + 1] == 'X'):
+                        pos += 2
+                        while true:
+                            val hc = source[pos]
+                            if hc == '_':
+                                pos += 1
+                                continue
+                            if hc >= '0' && hc <= '9':
+                                value = (value << 4) | ((hc - '0') cast i64)
+                                pos += 1
+                            elif hc >= 'a' && hc <= 'f':
+                                value = (value << 4) | ((hc - 'a' + 10) cast i64)
+                                pos += 1
+                            elif hc >= 'A' && hc <= 'F':
+                                value = (value << 4) | ((hc - 'A' + 10) cast i64)
+                                pos += 1
+                            else:
+                                break
+                    elif ch == '0' && (source[pos + 1] == 'b' || source[pos + 1] == 'B'):
+                        pos += 2
+                        while source[pos] == '0' || source[pos] == '1' || source[pos] == '_':
+                            if source[pos] != '_':
+                                value = (value << 1) | ((source[pos] - '0') cast i64)
+                            pos += 1
+                    else:
+                        while Lexer::isDigit(source[pos]) || source[pos] == '_':
+                            if source[pos] != '_':
+                                value = value * 10 + ((source[pos] - '0') cast i64)
+                            pos += 1
+                    self.emitData(TokenKind::INT, TokenData::NUM(value), path, line)
+                    continue
+
+                if Lexer::isAlpha(ch):
+                    val id_start = pos
+                    while Lexer::isAlpha(source[pos]) || Lexer::isDigit(source[pos]):
+                        pos += 1
+                    val id_len = pos - id_start
+                    val id_text = str::duplicateSliceWith(self.allocator, &source[id_start], id_len)
+                    val kind = Lexer::lookupKeyword(id_text)
+                    self.emitData(kind, TokenData::TEXT(id_text, id_len), path, line)
+                    continue
+
+                val c2 = source[pos + 1]
+                val c3 = c2 != 0 ? source[pos + 2] : 0
+
+                if ch == '.' && c2 == '.' && c3 == '=':
+                    self.emitSimple(TokenKind::DOT_DOT_EQ, path, line); pos += 3; continue
+                if ch == '<' && c2 == '<' && c3 == '=':
+                    self.emitSimple(TokenKind::SHL_EQ, path, line); pos += 3; continue
+                if ch == '>' && c2 == '>' && c3 == '=':
+                    self.emitSimple(TokenKind::SHR_EQ, path, line); pos += 3; continue
+
+                if ch == '.' && c2 == '.':
+                    self.emitSimple(TokenKind::DOT_DOT, path, line); pos += 2; continue
+                if ch == ':' && c2 == ':':
+                    self.emitSimple(TokenKind::COLON_COLON, path, line); pos += 2; continue
+                if ch == '-' && c2 == '>':
+                    self.emitSimple(TokenKind::ARROW, path, line); pos += 2; continue
+                if ch == '=' && c2 == '>':
+                    self.emitSimple(TokenKind::FAT_ARROW, path, line); pos += 2; continue
+                if ch == '|' && c2 == '>':
+                    self.emitSimple(TokenKind::PIPE_GT, path, line); pos += 2; continue
+                if ch == '=' && c2 == '=':
+                    self.emitSimple(TokenKind::EQ, path, line); pos += 2; continue
+                if ch == '!' && c2 == '=':
+                    self.emitSimple(TokenKind::NE, path, line); pos += 2; continue
+                if ch == '<' && c2 == '=':
+                    self.emitSimple(TokenKind::LE, path, line); pos += 2; continue
+                if ch == '<' && c2 == '<':
+                    self.emitSimple(TokenKind::SHL, path, line); pos += 2; continue
+                if ch == '>' && c2 == '=':
+                    self.emitSimple(TokenKind::GE, path, line); pos += 2; continue
+                if ch == '>' && c2 == '>':
+                    self.emitSimple(TokenKind::SHR, path, line); pos += 2; continue
+                if ch == '&' && c2 == '&':
+                    self.emitSimple(TokenKind::AND, path, line); pos += 2; continue
+                if ch == '|' && c2 == '|':
+                    self.emitSimple(TokenKind::OR, path, line); pos += 2; continue
+                if ch == '+' && c2 == '=':
+                    self.emitSimple(TokenKind::PLUS_EQ, path, line); pos += 2; continue
+                if ch == '-' && c2 == '=':
+                    self.emitSimple(TokenKind::MINUS_EQ, path, line); pos += 2; continue
+                if ch == '*' && c2 == '=':
+                    self.emitSimple(TokenKind::STAR_EQ, path, line); pos += 2; continue
+                if ch == '/' && c2 == '=':
+                    self.emitSimple(TokenKind::SLASH_EQ, path, line); pos += 2; continue
+                if ch == '%' && c2 == '=':
+                    self.emitSimple(TokenKind::PERCENT_EQ, path, line); pos += 2; continue
+                if ch == '&' && c2 == '=':
+                    self.emitSimple(TokenKind::AMP_EQ, path, line); pos += 2; continue
+                if ch == '|' && c2 == '=':
+                    self.emitSimple(TokenKind::PIPE_EQ, path, line); pos += 2; continue
+                if ch == '^' && c2 == '=':
+                    self.emitSimple(TokenKind::CARET_EQ, path, line); pos += 2; continue
+
+                pos += 1
+                match ch:
+                    '(' =>
+                        paren_depth += 1
+                        self.emitSimple(TokenKind::LPAREN, path, line)
+                    ')' =>
+                        if paren_depth > 0:
+                            paren_depth -= 1
+                        self.emitSimple(TokenKind::RPAREN, path, line)
+                    '{' =>
+                        paren_depth += 1
+                        self.emitSimple(TokenKind::LBRACE, path, line)
+                    '}' =>
+                        if paren_depth > 0:
+                            paren_depth -= 1
+                        self.emitSimple(TokenKind::RBRACE, path, line)
+                    '[' =>
+                        paren_depth += 1
+                        self.emitSimple(TokenKind::LBRACK, path, line)
+                    ']' =>
+                        if paren_depth > 0:
+                            paren_depth -= 1
+                        self.emitSimple(TokenKind::RBRACK, path, line)
+                    ',' => self.emitSimple(TokenKind::COMMA,    path, line)
+                    '.' => self.emitSimple(TokenKind::DOT,      path, line)
+                    ':' => self.emitSimple(TokenKind::COLON,    path, line)
+                    ';' => self.emitSimple(TokenKind::SEMI,     path, line)
+                    '?' => self.emitSimple(TokenKind::QUESTION, path, line)
+                    '=' => self.emitSimple(TokenKind::ASSIGN,   path, line)
+                    '+' => self.emitSimple(TokenKind::PLUS,     path, line)
+                    '-' => self.emitSimple(TokenKind::MINUS,    path, line)
+                    '*' => self.emitSimple(TokenKind::STAR,     path, line)
+                    '/' => self.emitSimple(TokenKind::SLASH,    path, line)
+                    '%' => self.emitSimple(TokenKind::PERCENT,  path, line)
+                    '&' => self.emitSimple(TokenKind::AMP,      path, line)
+                    '|' => self.emitSimple(TokenKind::PIPE,     path, line)
+                    '^' => self.emitSimple(TokenKind::CARET,    path, line)
+                    '~' => self.emitSimple(TokenKind::TILDE,    path, line)
+                    '!' => self.emitSimple(TokenKind::BANG,     path, line)
+                    '<' => self.emitSimple(TokenKind::LT,       path, line)
+                    '>' => self.emitSimple(TokenKind::GT,       path, line)
+                    _   => self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "unexpected character")
+
+            if line_has_token:
+                self.emitSimple(TokenKind::NEWLINE, path, line)
+            while indent_top > 0:
+                indent_top -= 1
+                self.emitData(TokenKind::DEDENT, TokenData::NUM(0), path, line)
+
+            self.include_depth -= 1
+            return

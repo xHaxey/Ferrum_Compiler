@@ -1,0 +1,315 @@
+module compiler::pe64Writer
+
+import std::mem
+import std::alloc
+import std::str
+
+const PE_IMAGE_BASE: u64       = 0x140000000
+const PE_SECTION_ALIGN: i64    = 0x1000
+const PE_FILE_ALIGN: i64       = 0x200
+const PE_MAX_IMPORTS: i64      = 256
+const PE_MAX_DLLS: i64         = 32
+
+const SECTION_TEXT_FLAGS: u32  = 0x60000020
+const SECTION_RDATA_FLAGS: u32 = 0x40000040
+const SECTION_DATA_FLAGS: u32  = 0xC0000040
+
+pub struct PeImport:
+    dll_name: *u8
+    symbol_name: *u8
+    iat_rva: i64
+
+struct PeImportGroup:
+    dll_name: *u8
+    iat_offset: i64
+    ilt_offset: i64
+    symbol_count: i64
+    name_rva: i64
+
+struct PeSection:
+    name: *u8
+    rva: i64
+    virtual_size: i64
+    raw_offset: i64
+    raw_size: i64
+    characteristics: u32
+    buffer: *alloc::ByteBuffer
+
+pub object Pe64Writer:
+    public:
+        func create(allocator: alloc::IAllocator) -> Pe64Writer:
+            val imports = allocator.allocate(PE_MAX_IMPORTS * sizeof(PeImport)) cast *PeImport
+            val groups  = allocator.allocate(PE_MAX_DLLS * sizeof(PeImportGroup)) cast *PeImportGroup
+            return Pe64Writer {
+                imports: imports,
+                import_count: 0,
+                groups: groups,
+                group_count: 0,
+                text_rva: 0,
+                has_rdata: false,
+                rdata_rva: 0,
+                has_idata: false,
+                idata_rva: 0,
+                idt_rva: 0,
+                idt_size: 0,
+                iat_rva: 0,
+                iat_size: 0,
+                has_data: false,
+                data_rva: 0,
+                idata_buffer: alloc::ByteBuffer::create(allocator, 65536),
+                executable_buffer: alloc::ByteBuffer::create(allocator, 4194304)
+            }
+
+        func textRva(self) -> i64 = self.text_rva
+        func rdataRva(self) -> i64 = self.rdata_rva
+        func dataRva(self) -> i64 = self.data_rva
+
+        func addImport(var self, dll_name: *u8, symbol_name: *u8) -> *PeImport:
+            val existing = self.findImport(symbol_name)
+            if existing != null:
+                return existing
+            val entry = &self.imports[self.import_count]
+            self.import_count += 1
+            entry.dll_name    = dll_name
+            entry.symbol_name = symbol_name
+            entry.iat_rva     = 0
+            return entry
+
+        func computeLayout(var self, text_size: i64, rdata_size: i64, data_size: i64):
+            self.text_rva = PE_SECTION_ALIGN
+            val text_vsize = text_size == 0 ? 1 : text_size
+            var next_rva = mem::alignUp(self.text_rva + text_vsize, PE_SECTION_ALIGN)
+
+            self.has_rdata = false
+            if rdata_size > 0:
+                self.has_rdata = true
+                self.rdata_rva = next_rva
+                next_rva = mem::alignUp(self.rdata_rva + rdata_size, PE_SECTION_ALIGN)
+
+            self.has_idata = false
+            if self.import_count > 0:
+                self.has_idata = true
+                self.idata_rva = next_rva
+                self.buildImportSection()
+                next_rva = mem::alignUp(self.idata_rva + self.idata_buffer.length(), PE_SECTION_ALIGN)
+
+            self.has_data = false
+            if data_size > 0:
+                self.has_data = true
+                self.data_rva = next_rva
+
+        func buildExecutable(var self, text_buffer: *alloc::ByteBuffer, rdata_buffer: *alloc::ByteBuffer, data_buffer: *alloc::ByteBuffer, entry_rva: i64) -> *alloc::ByteBuffer:
+            var sections: [PeSection; 4]
+            val section_ptr = sections cast *PeSection
+            var section_count = 0
+            section_count = Pe64Writer::appendSection(section_ptr, section_count, ".text\0\0\0", self.text_rva, text_buffer, SECTION_TEXT_FLAGS)
+            if self.has_rdata:
+                section_count = Pe64Writer::appendSection(section_ptr, section_count, ".rdata\0\0", self.rdata_rva, rdata_buffer, SECTION_RDATA_FLAGS)
+            if self.has_idata:
+                section_count = Pe64Writer::appendSection(section_ptr, section_count, ".idata\0\0", self.idata_rva, &self.idata_buffer, SECTION_DATA_FLAGS)
+            if self.has_data:
+                section_count = Pe64Writer::appendSection(section_ptr, section_count, ".data\0\0\0", self.data_rva, data_buffer, SECTION_DATA_FLAGS)
+
+            val header_size = mem::alignUp(0x80 + 4 + 20 + 240 + section_count * 40, PE_FILE_ALIGN)
+            var raw_cursor = header_size
+            var initialized_data_size = 0
+            for index in 0..section_count:
+                val sec = &section_ptr[index]
+                sec.raw_offset = raw_cursor
+                raw_cursor += sec.raw_size
+                if index > 0:
+                    initialized_data_size += sec.raw_size
+
+            val last_sec = &section_ptr[section_count - 1]
+            val image_size = mem::alignUp(last_sec.rva + last_sec.virtual_size, PE_SECTION_ALIGN)
+
+            self.executable_buffer.clear()
+
+            // DOS Header (0x80 bytes) with e_lfanew = 0x80
+            self.executable_buffer.writeZeros(0x80)
+            self.executable_buffer.patchByte(0, 'M')
+            self.executable_buffer.patchByte(1, 'Z')
+            self.executable_buffer.patchU32(0x3C, 0x80)
+
+            // PE Signature + COFF Header (AMD64)
+            self.executable_buffer.writeU32(0x00004550)
+            self.executable_buffer.writeU16(0x8664)
+            self.executable_buffer.writeU16(section_count cast u16)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU16(240)
+            self.executable_buffer.writeU16(0x0022)
+
+            // Optional Header PE32+
+            self.executable_buffer.writeU16(0x020B)
+            self.executable_buffer.writeByte(2)
+            self.executable_buffer.writeByte(0)
+            self.executable_buffer.writeU32(section_ptr[0].raw_size cast u32)
+            self.executable_buffer.writeU32(initialized_data_size cast u32)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU32(entry_rva cast u32)
+            self.executable_buffer.writeU32(self.text_rva cast u32)
+            self.executable_buffer.writeU64(PE_IMAGE_BASE)
+            self.executable_buffer.writeU32(PE_SECTION_ALIGN cast u32)
+            self.executable_buffer.writeU32(PE_FILE_ALIGN cast u32)
+            self.executable_buffer.writeU16(6)
+            self.executable_buffer.writeU16(0)
+            self.executable_buffer.writeU16(0)
+            self.executable_buffer.writeU16(0)
+            self.executable_buffer.writeU16(6)
+            self.executable_buffer.writeU16(0)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU32(image_size cast u32)
+            self.executable_buffer.writeU32(header_size cast u32)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU16(3)
+            self.executable_buffer.writeU16(0x8100)
+            self.executable_buffer.writeU64(0x100000)
+            self.executable_buffer.writeU64(0x1000)
+            self.executable_buffer.writeU64(0x100000)
+            self.executable_buffer.writeU64(0x1000)
+            self.executable_buffer.writeU32(0)
+            self.executable_buffer.writeU32(16)
+
+            // Data Directories (16 entries: index 1 = Import Table, index 12 = IAT)
+            for dir_index in 0..16:
+                if dir_index == 1 && self.has_idata:
+                    self.executable_buffer.writeU32(self.idt_rva cast u32)
+                    self.executable_buffer.writeU32(self.idt_size cast u32)
+                elif dir_index == 12 && self.has_idata:
+                    self.executable_buffer.writeU32(self.iat_rva cast u32)
+                    self.executable_buffer.writeU32(self.iat_size cast u32)
+                else:
+                    self.executable_buffer.writeU64(0)
+
+            // Section Headers
+            for sec_index in 0..section_count:
+                val sec = &section_ptr[sec_index]
+                self.executable_buffer.writeBytes(sec.name, 8)
+                self.executable_buffer.writeU32(sec.virtual_size cast u32)
+                self.executable_buffer.writeU32(sec.rva cast u32)
+                self.executable_buffer.writeU32(sec.raw_size cast u32)
+                self.executable_buffer.writeU32(sec.raw_offset cast u32)
+                self.executable_buffer.writeU32(0)
+                self.executable_buffer.writeU32(0)
+                self.executable_buffer.writeU32(0)
+                self.executable_buffer.writeU32(sec.characteristics)
+
+            self.executable_buffer.writeZeros(header_size - self.executable_buffer.length())
+
+            // Section Bodies
+            for body_index in 0..section_count:
+                val sec = &section_ptr[body_index]
+                val sec_buf = sec.buffer
+                self.executable_buffer.writeBytes(sec_buf.data(), sec_buf.length())
+                self.executable_buffer.writeZeros(sec.raw_size - sec_buf.length())
+
+            return &self.executable_buffer
+
+    private:
+        imports: *PeImport
+        import_count: i64
+        groups: *PeImportGroup
+        group_count: i64
+        text_rva: i64
+        has_rdata: bool
+        rdata_rva: i64
+        has_idata: bool
+        idata_rva: i64
+        idt_rva: i64
+        idt_size: i64
+        iat_rva: i64
+        iat_size: i64
+        has_data: bool
+        data_rva: i64
+        idata_buffer: alloc::ByteBuffer
+        executable_buffer: alloc::ByteBuffer
+
+        func findImport(self, symbol_name: *u8) -> *PeImport:
+            for index in 0..self.import_count:
+                val entry = &self.imports[index]
+                if str::equals(entry.symbol_name, symbol_name):
+                    return entry
+            return null
+
+        func appendSection(sections: *PeSection, index: i64, name: *u8, rva: i64, buffer: *alloc::ByteBuffer, characteristics: u32) -> i64:
+            val sec = &sections[index]
+            val vsize = buffer.length() == 0 ? 1 : buffer.length()
+            sec.name            = name
+            sec.rva             = rva
+            sec.virtual_size    = vsize
+            sec.raw_size        = mem::alignUp(vsize, PE_FILE_ALIGN)
+            sec.characteristics = characteristics
+            sec.buffer          = buffer
+            return index + 1
+
+        func buildImportSection(var self):
+            self.group_count = 0
+            self.idata_buffer.clear()
+
+            for index in 0..self.import_count:
+                val imp = &self.imports[index]
+                var group_idx = -1
+                for gi in 0..self.group_count:
+                    if str::equalsIgnoreCase(self.groups[gi].dll_name, imp.dll_name):
+                        group_idx = gi
+                        break
+                if group_idx < 0:
+                    group_idx = self.group_count
+                    self.group_count += 1
+                    self.groups[group_idx].dll_name     = imp.dll_name
+                    self.groups[group_idx].symbol_count = 0
+                self.groups[group_idx].symbol_count += 1
+
+            // [0] IAT
+            self.iat_rva = self.idata_rva
+            for gi in 0..self.group_count:
+                val grp = &self.groups[gi]
+                grp.iat_offset = self.idata_buffer.length()
+                for ii in 0..self.import_count:
+                    val imp = &self.imports[ii]
+                    if str::equalsIgnoreCase(imp.dll_name, grp.dll_name):
+                        imp.iat_rva = self.idata_rva + self.idata_buffer.length()
+                        self.idata_buffer.writeU64(0)
+                self.idata_buffer.writeU64(0)
+            self.iat_size = self.idata_buffer.length()
+
+            // [1] Import Directory Table (IDT)
+            self.idata_buffer.alignTo(4)
+            val idt_offset = self.idata_buffer.length()
+            self.idt_rva  = self.idata_rva + idt_offset
+            self.idt_size = (self.group_count + 1) * 20
+            self.idata_buffer.writeZeros(self.idt_size)
+
+            // [2] Import Lookup Tables (ILT)
+            self.idata_buffer.alignTo(8)
+            for gi2 in 0..self.group_count:
+                val grp = &self.groups[gi2]
+                grp.ilt_offset = self.idata_buffer.length()
+                self.idata_buffer.writeZeros((grp.symbol_count + 1) * 8)
+
+            // [3] Hint/Name entries patched into IAT and ILT
+            for gi3 in 0..self.group_count:
+                val grp = &self.groups[gi3]
+                var slot = 0
+                for ii in 0..self.import_count:
+                    val imp = &self.imports[ii]
+                    if str::equalsIgnoreCase(imp.dll_name, grp.dll_name):
+                        self.idata_buffer.alignTo(2)
+                        val hint_name_rva = self.idata_rva + self.idata_buffer.length()
+                        self.idata_buffer.writeU16(0)
+                        self.idata_buffer.writeBytes(imp.symbol_name, str::length(imp.symbol_name) + 1)
+                        self.idata_buffer.patchU64(grp.iat_offset + slot * 8, hint_name_rva cast u64)
+                        self.idata_buffer.patchU64(grp.ilt_offset + slot * 8, hint_name_rva cast u64)
+                        slot += 1
+
+            // [4] DLL names patched into IDT descriptors
+            for gi4 in 0..self.group_count:
+                val grp = &self.groups[gi4]
+                val name_rva = self.idata_rva + self.idata_buffer.length()
+                self.idata_buffer.writeBytes(grp.dll_name, str::length(grp.dll_name) + 1)
+                val desc_offset = idt_offset + gi4 * 20
+                self.idata_buffer.patchU32(desc_offset + 0,  (self.idata_rva + grp.ilt_offset) cast u32)
+                self.idata_buffer.patchU32(desc_offset + 12, name_rva cast u32)
+                self.idata_buffer.patchU32(desc_offset + 16, (self.idata_rva + grp.iat_offset) cast u32)

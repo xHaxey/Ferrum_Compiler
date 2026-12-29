@@ -1,0 +1,97 @@
+module std::io
+
+import std::win
+import std::str
+
+global g_stdout_handle: *u8 = null
+global g_stderr_handle: *u8 = null
+
+func ensureHandles():
+    if g_stdout_handle == null:
+        g_stdout_handle = win::GetStdHandle(win::STD_OUTPUT_HANDLE)
+    if g_stderr_handle == null:
+        g_stderr_handle = win::GetStdHandle(win::STD_ERROR_HANDLE)
+
+pub func init() = ensureHandles()
+
+pub func writeHandle(handle: *u8, data: *u8, byte_length: i64) -> u32:
+    var written: u32 = 0
+    win::WriteFile(handle, data, byte_length cast u32, &written, null)
+    return written
+
+pub func printBytes(data: *u8, byte_length: i64):
+    ensureHandles()
+    writeHandle(g_stdout_handle, data, byte_length)
+
+pub func print(text: *u8) = printBytes(text, str::length(text))
+
+pub func printLine(text: *u8):
+    print(text)
+    print("\n")
+
+pub func printErrorBytes(data: *u8, byte_length: i64):
+    ensureHandles()
+    writeHandle(g_stderr_handle, data, byte_length)
+
+pub func printError(text: *u8) = printErrorBytes(text, str::length(text))
+
+pub func printErrorLine(text: *u8):
+    printError(text)
+    printError("\n")
+
+func writeU64ToHandle(handle: *u8, var value: u64):
+    var buffer: [u8; 32]
+    if value == 0:
+        buffer[0] = '0'
+        writeHandle(handle, buffer cast *u8, 1)
+        return
+    var digit_count = 0
+    while value > 0:
+        buffer[digit_count] = ('0' + (value % 10)) cast u8
+        value /= 10
+        digit_count += 1
+    var left = 0
+    var right = digit_count - 1
+    while left < right:
+        val temp = buffer[left]
+        buffer[left] = buffer[right]
+        buffer[right] = temp
+        left += 1
+        right -= 1
+    writeHandle(handle, buffer cast *u8, digit_count)
+
+pub func printU64(value: u64):
+    ensureHandles()
+    writeU64ToHandle(g_stdout_handle, value)
+
+pub func printI64(value: i64):
+    ensureHandles()
+    if value < 0:
+        print("-")
+        writeU64ToHandle(g_stdout_handle, (0 cast u64) - (value cast u64))
+    else:
+        writeU64ToHandle(g_stdout_handle, value cast u64)
+
+pub func printErrorU64(value: u64):
+    ensureHandles()
+    writeU64ToHandle(g_stderr_handle, value)
+
+pub func printErrorI64(value: i64):
+    ensureHandles()
+    if value < 0:
+        printError("-")
+        writeU64ToHandle(g_stderr_handle, (0 cast u64) - (value cast u64))
+    else:
+        writeU64ToHandle(g_stderr_handle, value cast u64)
+
+pub func panic(message: *u8):
+    printErrorLine(message)
+    win::ExitProcess(1)
+
+pub func panicAt(file_path: *u8, line: i64, message: *u8):
+    printError(file_path != null ? file_path : "<input>")
+    printError(":")
+    printErrorU64(line cast u64)
+    printError(": error: ")
+    printErrorLine(message)
+    win::ExitProcess(1)

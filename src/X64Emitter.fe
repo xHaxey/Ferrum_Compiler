@@ -1,0 +1,542 @@
+module compiler::x64Emitter
+
+import std::mem
+import std::alloc
+import compiler::diagnostics as diag
+import compiler::ir
+import compiler::regAlloc as ra
+import compiler::pe64Writer as pe64
+import compiler::x64Assembler as x64
+
+const MAX_FIXUPS: i64 = 65536
+
+enum FixupKind:
+    FN
+    IAT
+    RDATA
+    DATA
+    VTABLE
+
+struct CodeFixup:
+    kind: FixupKind
+    offset: i64
+    target_id: i64
+
+pub object X64Emitter:
+    public:
+        func create(allocator: alloc::IAllocator, diagnostics: *diag::DiagnosticBag) -> X64Emitter:
+            return X64Emitter {
+                allocator: allocator,
+                diagnostics: diagnostics,
+                text_buffer: alloc::ByteBuffer::create(allocator, 1048576),
+                rdata_buffer: alloc::ByteBuffer::create(allocator, 1048576),
+                data_buffer: alloc::ByteBuffer::create(allocator, 1048576),
+                pe_writer: pe64::Pe64Writer::create(allocator),
+                reg_alloc: ra::RegisterAllocator::create(allocator),
+                fixups: allocator.allocate(MAX_FIXUPS * sizeof(CodeFixup)) cast *CodeFixup,
+                fixup_count: 0,
+                saved_regs: allocator.allocate(16 * 8) cast *i64,
+                saved_count: 0,
+                local_base: 0
+            }
+
+        func emitProgram(var self, program: *ir::IrProgram) -> *alloc::ByteBuffer ! diag::CompilerError:
+            self.text_buffer.clear()
+            self.rdata_buffer.clear()
+            self.data_buffer.clear()
+            self.fixup_count = 0
+
+            for index in 0..program.extern_count:
+                val ext = &program.externs[index]
+                ext.pe_import = self.pe_writer.addImport(ext.dll_name, ext.symbol_name)
+
+            for index in 0..program.rdata_count:
+                val rd = &program.rdatas[index]
+                rd.rdata_offset = self.rdata_buffer.length()
+                self.rdata_buffer.writeBytes(rd.data_ptr, rd.byte_length)
+
+            for index in 0..program.vtable_count:
+                val vt = &program.vtables[index]
+                self.rdata_buffer.alignTo(8)
+                vt.rdata_offset = self.rdata_buffer.length()
+                self.rdata_buffer.writeZeros(vt.fn_count * 8)
+
+            for index in 0..program.global_count:
+                val glb = &program.globals[index]
+                val alignment = glb.align < 1 ? 1 : glb.align
+                self.data_buffer.alignTo(alignment)
+                glb.data_offset = self.data_buffer.length()
+                if glb.has_init && (glb.size == 1 || glb.size == 2 || glb.size == 4 || glb.size == 8):
+                    val raw = glb.init_value cast u64
+                    if glb.size == 1:
+                        self.data_buffer.writeByte(raw cast u8)
+                    elif glb.size == 2:
+                        self.data_buffer.writeU16(raw cast u16)
+                    elif glb.size == 4:
+                        self.data_buffer.writeU32(raw cast u32)
+                    else:
+                        self.data_buffer.writeU64(raw)
+                else:
+                    self.data_buffer.writeZeros(glb.size)
+
+            var asm = x64::X64Assembler::create(&self.text_buffer)
+            asm.emitSubRspImm(40)
+            self.addFixup(FixupKind::FN, asm.emitCallRel32(), program.entry_fn_id)? escape
+            asm.emitMovRegReg(x64::REG_RCX, x64::REG_RAX)
+            self.addFixup(FixupKind::IAT, asm.emitCallIatRip(), program.exit_extern_id)? escape
+
+            for index in 0..program.function_count:
+                self.emitFunction(program, &program.functions[index], &asm)? escape
+
+            self.pe_writer.computeLayout(self.text_buffer.length(), self.rdata_buffer.length(), self.data_buffer.length())
+
+            val text_rva  = self.pe_writer.textRva()
+            val rdata_rva = self.pe_writer.rdataRva()
+            val data_rva  = self.pe_writer.dataRva()
+
+            // Populate PIC-safe relative vtable entries: fn_rva - vtable_rva.
+            for vi in 0..program.vtable_count:
+                val vt = &program.vtables[vi]
+                val vt_rva = rdata_rva + vt.rdata_offset
+                for mi in 0..vt.fn_count:
+                    val fid = program.vtable_fns[vt.fn_start + mi]
+                    val fn_rva = text_rva + program.functions[fid].text_offset
+                    val relative = fn_rva - vt_rva
+                    self.rdata_buffer.patchU64(vt.rdata_offset + mi * 8, relative cast u64)
+
+            for fi in 0..self.fixup_count:
+                val fix = &self.fixups[fi]
+                val target_rva = match fix.kind:
+                    FixupKind::FN     => text_rva + program.functions[fix.target_id].text_offset
+                    FixupKind::IAT    => program.externs[fix.target_id].pe_import.iat_rva
+                    FixupKind::RDATA  => rdata_rva + program.rdatas[fix.target_id].rdata_offset
+                    FixupKind::DATA   => data_rva + program.globals[fix.target_id].data_offset
+                    FixupKind::VTABLE => rdata_rva + program.vtables[fix.target_id].rdata_offset
+                val disp = target_rva - (text_rva + fix.offset + 4)
+                self.text_buffer.patchU32(fix.offset, disp cast u32)
+
+            return self.pe_writer.buildExecutable(&self.text_buffer, &self.rdata_buffer, &self.data_buffer, text_rva)
+
+    private:
+        allocator: alloc::IAllocator
+        diagnostics: *diag::DiagnosticBag
+        text_buffer: alloc::ByteBuffer
+        rdata_buffer: alloc::ByteBuffer
+        data_buffer: alloc::ByteBuffer
+        pe_writer: pe64::Pe64Writer
+        reg_alloc: ra::RegisterAllocator
+        fixups: *CodeFixup
+        fixup_count: i64
+        saved_regs: *i64
+        saved_count: i64
+        local_base: i64
+
+        func addFixup(var self, kind: FixupKind, offset: i64, target_id: i64) -> void ! diag::CompilerError:
+            if self.fixup_count >= MAX_FIXUPS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::BACKEND, "x64 fixup limit exceeded")
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BACKEND, "ferrum: x64 fixup limit exceeded")
+            val fix = &self.fixups[self.fixup_count]
+            self.fixup_count += 1
+            fix.kind      = kind
+            fix.offset    = offset
+            fix.target_id = target_id
+            return
+
+        func spillDisp(self, vreg: i64) -> i64 =
+            -(self.local_base + (self.reg_alloc.spillSlotFor(vreg) + 1) * 8)
+
+        func loadVRegInto(self, asm: *x64::X64Assembler, vreg: i64, target_reg: i64):
+            val phys = self.reg_alloc.physRegFor(vreg)
+            if phys >= 0:
+                asm.emitMovRegReg(target_reg, phys)
+            else:
+                asm.emitMovRegMemDisp(target_reg, x64::REG_RBP, self.spillDisp(vreg))
+
+        func readVReg(self, asm: *x64::X64Assembler, vreg: i64, scratch_reg: i64) -> i64:
+            val phys = self.reg_alloc.physRegFor(vreg)
+            if phys >= 0:
+                return phys
+            asm.emitMovRegMemDisp(scratch_reg, x64::REG_RBP, self.spillDisp(vreg))
+            return scratch_reg
+
+        func storeVRegFrom(self, asm: *x64::X64Assembler, vreg: i64, src_reg: i64):
+            if vreg < 0:
+                return
+            val phys = self.reg_alloc.physRegFor(vreg)
+            if phys >= 0:
+                asm.emitMovRegReg(phys, src_reg)
+            elif self.reg_alloc.spillSlotFor(vreg) >= 0:
+                asm.emitMovMemDispReg(x64::REG_RBP, self.spillDisp(vreg), src_reg)
+
+        func conditionOpcode(condition_raw: i64) -> u8:
+            if condition_raw == (ir::IrCondition::EQ  cast i64):
+                return x64::CC_E
+            if condition_raw == (ir::IrCondition::NE  cast i64):
+                return x64::CC_NE
+            if condition_raw == (ir::IrCondition::LT  cast i64):
+                return x64::CC_L
+            if condition_raw == (ir::IrCondition::LE  cast i64):
+                return x64::CC_LE
+            if condition_raw == (ir::IrCondition::GT  cast i64):
+                return x64::CC_G
+            if condition_raw == (ir::IrCondition::GE  cast i64):
+                return x64::CC_GE
+            if condition_raw == (ir::IrCondition::ULT cast i64):
+                return x64::CC_B
+            if condition_raw == (ir::IrCondition::ULE cast i64):
+                return x64::CC_BE
+            if condition_raw == (ir::IrCondition::UGT cast i64):
+                return x64::CC_A
+            return x64::CC_AE
+
+        func emitEpilogue(self, asm: *x64::X64Assembler):
+            val saved_bytes = self.saved_count * 8
+            if saved_bytes == 0:
+                asm.emitMovRegReg(x64::REG_RSP, x64::REG_RBP)
+            else:
+                asm.emitLeaRegMemDisp(x64::REG_RSP, x64::REG_RBP, -saved_bytes)
+            var index = self.saved_count
+            while index > 0:
+                index -= 1
+                asm.emitPopReg(self.saved_regs[index])
+            asm.emitPopReg(x64::REG_RBP)
+            asm.emitRet()
+
+        func emitFunction(var self, program: *ir::IrProgram, func_entry: *ir::IrFunc, asm: *x64::X64Assembler) -> void ! diag::CompilerError:
+            self.reg_alloc.allocateFunction(program, func_entry)
+
+            self.saved_count = 0
+            val callee_mask = self.reg_alloc.usedCalleeSavedMask()
+            for pi in ra::CALLER_SAVED_END..ra::POOL_SIZE:
+                val phys = ra::RegisterAllocator::poolRegister(pi)
+                if (callee_mask & ((1 cast u64) << (phys cast u64))) != 0:
+                    self.saved_regs[self.saved_count] = phys
+                    self.saved_count += 1
+
+            var has_call = false
+            var max_args = 0
+            for index in 0..func_entry.inst_count:
+                val inst = &program.instructions[func_entry.inst_start + index]
+                if inst.op == ir::IrOp::CALL_FN || inst.op == ir::IrOp::CALL_EXT || inst.op == ir::IrOp::CALL_IND:
+                    has_call = true
+                    if inst.arg_count > max_args:
+                        max_args = inst.arg_count
+
+            val outgoing_slots = has_call ? (max_args < 4 ? 4 : max_args) : 0
+            val outgoing_bytes = outgoing_slots * 8
+
+            val saved_bytes = self.saved_count * 8
+            val local_bytes = mem::alignUp(func_entry.stack_bytes, 8)
+            val spill_bytes = self.reg_alloc.spillCount() * 8
+            self.local_base = saved_bytes + local_bytes
+            val total_below_rbp = mem::alignUp(saved_bytes + local_bytes + spill_bytes + outgoing_bytes, 16)
+            val sub_rsp = total_below_rbp - saved_bytes
+
+            func_entry.text_offset = asm.currentOffset()
+            asm.emitPushReg(x64::REG_RBP)
+            asm.emitMovRegReg(x64::REG_RBP, x64::REG_RSP)
+
+            if func_entry.param_count >= 1:
+                asm.emitMovMemDispReg(x64::REG_RBP, 16, x64::REG_RCX)
+            if func_entry.param_count >= 2:
+                asm.emitMovMemDispReg(x64::REG_RBP, 24, x64::REG_RDX)
+            if func_entry.param_count >= 3:
+                asm.emitMovMemDispReg(x64::REG_RBP, 32, x64::REG_R8)
+            if func_entry.param_count >= 4:
+                asm.emitMovMemDispReg(x64::REG_RBP, 40, x64::REG_R9)
+
+            for si in 0..self.saved_count:
+                asm.emitPushReg(self.saved_regs[si])
+            asm.emitSubRspImm(sub_rsp)
+
+            val label_count = func_entry.label_count
+            val label_offsets = self.allocator.allocate((label_count > 0 ? label_count : 1) * 8) cast *i64
+            for li in 0..label_count:
+                label_offsets[li] = -1
+            val branch_patches = self.allocator.allocate((func_entry.inst_count > 0 ? func_entry.inst_count : 1) * 8) cast *i64
+            val branch_labels  = self.allocator.allocate((func_entry.inst_count > 0 ? func_entry.inst_count : 1) * 8) cast *i64
+            var branch_count = 0
+
+            for index in 0..func_entry.inst_count:
+                val inst = &program.instructions[func_entry.inst_start + index]
+                val op = inst.op
+                val dst = inst.dst
+
+                if op == ir::IrOp::NOP:
+                    continue
+
+                if op == ir::IrOp::LABEL:
+                    label_offsets[inst.aux] = asm.currentOffset()
+                    continue
+
+                if op == ir::IrOp::CONST:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    if dst_reg >= 0:
+                        asm.emitMovRegImm(dst_reg, inst.imm)
+                    elif dst >= 0 && self.reg_alloc.spillSlotFor(dst) >= 0:
+                        asm.emitMovRegImm(x64::REG_RAX, inst.imm)
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::MOV:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val src_reg = self.reg_alloc.physRegFor(inst.src1)
+                    if dst_reg >= 0 && src_reg >= 0:
+                        asm.emitMovRegReg(dst_reg, src_reg)
+                    elif dst_reg >= 0:
+                        self.loadVRegInto(asm, inst.src1, dst_reg)
+                    elif src_reg >= 0:
+                        self.storeVRegFrom(asm, dst, src_reg)
+                    else:
+                        self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::PARAM:
+                    val disp = 16 + inst.aux * 8
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    if dst_reg >= 0:
+                        asm.emitMovRegMemDisp(dst_reg, x64::REG_RBP, disp)
+                    elif dst >= 0 && self.reg_alloc.spillSlotFor(dst) >= 0:
+                        asm.emitMovRegMemDisp(x64::REG_RAX, x64::REG_RBP, disp)
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::ADDR_LOCAL:
+                    val disp = -self.local_base + inst.imm
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    if dst_reg >= 0:
+                        asm.emitLeaRegMemDisp(dst_reg, x64::REG_RBP, disp)
+                    elif dst >= 0 && self.reg_alloc.spillSlotFor(dst) >= 0:
+                        asm.emitLeaRegMemDisp(x64::REG_RAX, x64::REG_RBP, disp)
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::ADDR_GLOBAL || op == ir::IrOp::ADDR_RDATA || op == ir::IrOp::ADDR_FN || op == ir::IrOp::ADDR_VTABLE:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    val patch_off = asm.emitLeaRegRip(target_reg)
+                    val kind = match op:
+                        ir::IrOp::ADDR_GLOBAL => FixupKind::DATA
+                        ir::IrOp::ADDR_RDATA  => FixupKind::RDATA
+                        ir::IrOp::ADDR_FN     => FixupKind::FN
+                        _                     => FixupKind::VTABLE
+                    self.addFixup(kind, patch_off, inst.aux)? escape
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::LOAD:
+                    val ptr_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitLoadRegMem(target_reg, ptr_reg, inst.aux)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::STORE:
+                    val ptr_reg = self.readVReg(asm, inst.src1, x64::REG_RCX)
+                    val val_reg = self.readVReg(asm, inst.src2, x64::REG_RAX)
+                    asm.emitStoreMemReg(ptr_reg, val_reg, inst.aux)
+                    continue
+
+                if op == ir::IrOp::COPY_BYTES:
+                    self.loadVRegInto(asm, inst.src1, x64::REG_RCX)
+                    self.loadVRegInto(asm, inst.src2, x64::REG_RAX)
+                    asm.emitCopyBytesR11(inst.imm)
+                    continue
+
+                if op == ir::IrOp::ZERO_BYTES:
+                    self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                    asm.emitZeroBytesRax(inst.imm)
+                    continue
+
+                if op == ir::IrOp::ADD_IMM:
+                    val src_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    if ir::fitsI32(inst.imm):
+                        asm.emitLeaRegMemDisp(target_reg, src_reg, inst.imm)
+                    else:
+                        asm.emitMovRegReg(target_reg, src_reg)
+                        asm.emitMovRegImm(x64::REG_RCX, inst.imm)
+                        asm.emitAddRegReg(target_reg, x64::REG_RCX)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::ADD || op == ir::IrOp::MUL || op == ir::IrOp::AND || op == ir::IrOp::OR || op == ir::IrOp::XOR:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val s1_reg  = self.reg_alloc.physRegFor(inst.src1)
+                    val s2_reg  = self.reg_alloc.physRegFor(inst.src2)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    var rhs_reg = x64::REG_RCX
+                    if s1_reg == target_reg:
+                        rhs_reg = self.readVReg(asm, inst.src2, x64::REG_RCX)
+                    elif s2_reg == target_reg:
+                        rhs_reg = self.readVReg(asm, inst.src1, x64::REG_RCX)
+                    else:
+                        self.loadVRegInto(asm, inst.src1, target_reg)
+                        rhs_reg = self.readVReg(asm, inst.src2, x64::REG_RCX)
+                    if op == ir::IrOp::ADD:
+                        asm.emitAddRegReg(target_reg, rhs_reg)
+                    if op == ir::IrOp::MUL:
+                        asm.emitImulRegReg(target_reg, rhs_reg)
+                    if op == ir::IrOp::AND:
+                        asm.emitAndRegReg(target_reg, rhs_reg)
+                    if op == ir::IrOp::OR:
+                        asm.emitOrRegReg(target_reg, rhs_reg)
+                    if op == ir::IrOp::XOR:
+                        asm.emitXorRegReg(target_reg, rhs_reg)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::SUB:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val s1_reg  = self.reg_alloc.physRegFor(inst.src1)
+                    val s2_reg  = self.reg_alloc.physRegFor(inst.src2)
+                    if dst_reg >= 0 && dst_reg == s2_reg && dst_reg != s1_reg:
+                        self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                        asm.emitSubRegReg(x64::REG_RAX, dst_reg)
+                        asm.emitMovRegReg(dst_reg, x64::REG_RAX)
+                    else:
+                        val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                        if s1_reg != target_reg:
+                            self.loadVRegInto(asm, inst.src1, target_reg)
+                        val rhs_reg = self.readVReg(asm, inst.src2, x64::REG_RCX)
+                        asm.emitSubRegReg(target_reg, rhs_reg)
+                        if dst_reg < 0:
+                            self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::IDIV || op == ir::IrOp::IMOD || op == ir::IrOp::UDIV || op == ir::IrOp::UMOD:
+                    self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                    self.loadVRegInto(asm, inst.src2, x64::REG_RCX)
+                    if op == ir::IrOp::IDIV || op == ir::IrOp::IMOD:
+                        asm.emitIdivRaxRcx()
+                    else:
+                        asm.emitUdivRaxRcx()
+                    val result_reg = (op == ir::IrOp::IMOD || op == ir::IrOp::UMOD) ? x64::REG_RDX : x64::REG_RAX
+                    self.storeVRegFrom(asm, dst, result_reg)
+                    continue
+
+                if op == ir::IrOp::SHL || op == ir::IrOp::SHR || op == ir::IrOp::SAR:
+                    self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                    self.loadVRegInto(asm, inst.src2, x64::REG_RCX)
+                    if op == ir::IrOp::SHL:
+                        asm.emitShlRaxCl()
+                    if op == ir::IrOp::SHR:
+                        asm.emitShrRaxCl()
+                    if op == ir::IrOp::SAR:
+                        asm.emitSarRaxCl()
+                    self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::NEG || op == ir::IrOp::NOT:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    self.loadVRegInto(asm, inst.src1, target_reg)
+                    if op == ir::IrOp::NEG:
+                        asm.emitNegReg(target_reg)
+                    if op == ir::IrOp::NOT:
+                        asm.emitNotReg(target_reg)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::LNOT || op == ir::IrOp::TO_BOOL:
+                    val src_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    asm.emitTestRegReg(src_reg)
+                    asm.emitSetccAl(op == ir::IrOp::LNOT ? x64::CC_E : x64::CC_NE)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitMovzxRegAl(target_reg)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::TRUNC:
+                    val src_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitTruncRegReg(target_reg, src_reg, inst.aux)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::CMP:
+                    val r1 = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val r2 = self.readVReg(asm, inst.src2, x64::REG_RCX)
+                    asm.emitCmpRegReg(r1, r2)
+                    asm.emitSetccAl(X64Emitter::conditionOpcode(inst.aux))
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitMovzxRegAl(target_reg)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::JMP:
+                    branch_patches[branch_count] = asm.emitJmpRel32()
+                    branch_labels[branch_count]  = inst.aux
+                    branch_count += 1
+                    continue
+
+                if op == ir::IrOp::BRZ || op == ir::IrOp::BRNZ:
+                    val cond_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    branch_patches[branch_count] = op == ir::IrOp::BRZ ? asm.emitTestRegJz(cond_reg) : asm.emitTestRegJnz(cond_reg)
+                    branch_labels[branch_count]  = inst.aux
+                    branch_count += 1
+                    continue
+
+                if op == ir::IrOp::CALL_FN || op == ir::IrOp::CALL_EXT || op == ir::IrOp::CALL_IND:
+                    val arg_count = inst.arg_count
+                    for ai in 4..arg_count:
+                        val arg_vreg = program.call_args[inst.arg_start + ai]
+                        val arg_reg = self.readVReg(asm, arg_vreg, x64::REG_RAX)
+                        asm.emitMovMemDispReg(x64::REG_RSP, ai * 8, arg_reg)
+                    if op == ir::IrOp::CALL_IND:
+                        val fn_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                        asm.emitMovMemDispReg(x64::REG_RSP, 0, fn_reg)
+                    if arg_count >= 1:
+                        self.loadVRegInto(asm, program.call_args[inst.arg_start + 0], x64::REG_RCX)
+                    if arg_count >= 2:
+                        self.loadVRegInto(asm, program.call_args[inst.arg_start + 1], x64::REG_RDX)
+                    if arg_count >= 3:
+                        self.loadVRegInto(asm, program.call_args[inst.arg_start + 2], x64::REG_RAX)
+                    if arg_count >= 4:
+                        self.loadVRegInto(asm, program.call_args[inst.arg_start + 3], x64::REG_R11)
+                    if arg_count >= 3:
+                        asm.emitMovRegReg(x64::REG_R8, x64::REG_RAX)
+                    if arg_count >= 4:
+                        asm.emitMovRegReg(x64::REG_R9, x64::REG_R11)
+
+                    if op == ir::IrOp::CALL_EXT:
+                        self.addFixup(FixupKind::IAT, asm.emitCallIatRip(), inst.aux)? escape
+                    elif op == ir::IrOp::CALL_IND:
+                        asm.emitMovRegMemDisp(x64::REG_RAX, x64::REG_RSP, 0)
+                        asm.emitCallReg(x64::REG_RAX)
+                    else:
+                        self.addFixup(FixupKind::FN, asm.emitCallRel32(), inst.aux)? escape
+
+                    if dst >= 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::RET:
+                    if inst.src1 >= 0:
+                        self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                    else:
+                        asm.emitMovRegImm(x64::REG_RAX, 0)
+                    self.emitEpilogue(asm)
+                    continue
+
+            for bi in 0..branch_count:
+                val target = label_offsets[branch_labels[bi]]
+                if target < 0:
+                    self.diagnostics.reportGlobalError(diag::ErrorPhase::BACKEND, "undefined IR label in function")
+                    escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BACKEND, "ferrum: undefined IR label in function")
+                asm.patchRel32(branch_patches[bi], target)
+            return

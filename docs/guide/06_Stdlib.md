@@ -1,0 +1,83 @@
+# 06. Biblioteka standardowa (`std/`)
+
+Biblioteka standardowa leży w katalogu `std/` i jest wykrywana automatycznie przez kompilator. Wszystkie moduły mają nazwy `camelCase` (`std::alloc`, `std::fs`, ...) i pliki `PascalCase` (`Alloc.fe`, `Fs.fe`, ...).
+
+---
+
+## 1. `std::alloc` (`std/Alloc.fe`) — Alokatory pamięci i `ByteBuffer`
+
+Wspólny interfejs alokatora:
+```fe
+pub interface IAllocator:
+    func allocate(var self, byte_count: i64) -> *u8
+    func reallocate(var self, memory_ptr: *u8, old_size: i64, new_size: i64) -> *u8
+    func free(var self, memory_ptr: *u8)
+```
+
+### Dostępne implementacje
+- **`ArenaAllocator`** — szybki bump allocator na `VirtualAlloc` (wyrównanie 8 B). Metody: `create(capacity_bytes)`, `destroy()`, `reset()`, `usedBytes()`, `capacityBytes()`.
+- **`HeapAllocator`** — alokator ogólnego przeznaczenia na WinAPI (`HeapAlloc`/`HeapReAlloc`/`HeapFree`) ze śledzeniem aktywnych alokacji `liveAllocationCount()`.
+- **`PoolAllocator`** — alokator bloków stałego rozmiaru z intruzywną free-listą O(1) (zwracane bloki są zerowane). Metody: `create(block_size, block_capacity)`, `destroy()`, `usedBlockCount()`, `freeBlockCount()`.
+- **`DefaultArenaAllocator`** — adapter delegujący do globalnej areny roboczej `std::mem`.
+
+### `ByteBuffer` (kompozycja na dowolnym `IAllocator`)
+```fe
+var arena = alloc::ArenaAllocator::create(65536)
+var buffer = alloc::ByteBuffer::create(&arena, 256)
+buffer.writeCString("value=")
+buffer.writeI64Decimal(42)
+val text = buffer.asCString()
+buffer.destroy()
+arena.destroy()
+```
+Dostępne metody: `create`, `destroy`, `clear`, `reserve`, `alignTo`, `writeByte`, `writeU16`, `writeU32`, `writeU64`, `writeBytes`, `writeZeros`, `writeCString`, `writeU64Decimal`, `writeI64Decimal`, `writeHexByte`, `patchByte`, `patchU32`, `patchU64`, `asCString`, `data`, `length`, `capacity`.
+
+---
+
+## 2. `std::fs` (`std/Fs.fe`) — Pliki, katalogi i `IoError`
+
+```fe
+pub enum IoError:
+    OPEN_FAILED
+    STAT_FAILED
+    READ_FAILED
+    WRITE_FAILED
+    ALLOCATION_FAILED
+
+pub struct FileContent:
+    data: *u8
+    length: i64
+```
+- Odczyt i zapis z jawną obsługą błędów:
+  - `readFile(path: *u8) -> FileContent ! IoError`
+  - `readFileWith(allocator: alloc::IAllocator, path: *u8) -> FileContent ! IoError`
+  - `writeFile(path: *u8, data: *u8, byte_length: i64) -> void ! IoError`
+- Operacje plikowe i katalogowe:
+  - `fileExists`, `directoryExists`, `fileModifiedTime` (64-bitowy Windows `FILETIME`)
+  - `copyFile`, `deleteFile`, `replaceFileAtomic` (obsługuje bezpieczną podmianę uruchomionego `.exe` na Windows)
+  - `pathDirectoryName`, `pathJoin`
+  - `createDirectoryRecursive`, `removeDirectoryRecursive`, `walkDirectory(dir, callback: fn(*u8, bool))`
+
+---
+
+## 3. `std::str` (`std/Str.fe`) — Napisy C (`*u8`)
+
+- Porównania i wyszukiwanie: `length`, `equals`, `equalsIgnoreCase`, `toLowerAscii`, `toUpperAscii`, `startsWith`, `endsWith`, `contains`.
+- Alokacja i transformacje: `duplicateSlice`, `duplicateSliceWith(allocator, ...)`, `duplicate`, `concat`, `joinWithSeparator`, `replaceExtension`, `trimTrailingLineEndings`.
+
+---
+
+## 4. `std::io` (`std/Io.fe`) — Konsola (`stdout` / `stderr`)
+
+- Wyjście standardowe: `print`, `printLine`, `printBytes`, `printI64`, `printU64`.
+- Wyjście błędów: `printError`, `printErrorLine`, `printErrorBytes`, `printErrorI64`, `printErrorU64`.
+- Błędy krytyczne: `panic(message)`, `panicAt(file_path, line, message)`.
+
+---
+
+## 5. `std::proc`, `std::hash`, `std::mem`, `std::win`
+
+- **`std::proc` (`Proc.fe`):** `runProcess(cmd) -> i64`, `runProcessCapture(cmd, output_buffer: *alloc::ByteBuffer) -> i64` (przechwytuje `stdout`+`stderr` przez `CreatePipe`).
+- **`std::hash` (`Hash.fe`):** kryptograficzny FIPS 180-4 SHA-256: `sha256Bytes(data, len) -> *u8` oraz `sha256File(path) -> *u8 ! fs::IoError` (64-znakowy wielkoliterowy hex).
+- **`std::mem` (`Mem.fe`):** `alignUp`, `copyMemory`, `fillMemory`, `compareMemory`, `initDefaultArena`, `arenaAlloc`, `arenaUsedBytes`.
+- **`std::win` (`Win.fe`):** bezpośrednie deklaracje `extern "kernel32.dll"` i stałe WinAPI.

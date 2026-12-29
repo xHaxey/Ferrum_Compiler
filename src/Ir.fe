@@ -1,0 +1,614 @@
+module compiler::ir
+
+import std::mem
+import std::alloc
+import std::str
+import compiler::diagnostics as diag
+import compiler::pe64Writer as pe64
+
+pub const IR_MAX_INSTS: i64     = 131072
+pub const IR_MAX_CALL_ARGS: i64 = 131072
+pub const IR_MAX_FUNCS: i64     = 2048
+pub const IR_MAX_EXTERNS: i64   = 512
+pub const IR_MAX_GLOBALS: i64   = 2048
+pub const IR_MAX_RDATA: i64     = 8192
+pub const IR_MAX_VTABLES: i64   = 512
+pub const IR_MAX_VT_FNS: i64    = 4096
+
+pub enum IrOp:
+    NOP
+    CONST
+    MOV
+    PARAM
+    ADDR_LOCAL
+    ADDR_GLOBAL
+    ADDR_RDATA
+    ADDR_FN
+    ADDR_VTABLE
+    LOAD
+    STORE
+    COPY_BYTES
+    ZERO_BYTES
+    ADD
+    ADD_IMM
+    SUB
+    MUL
+    IDIV
+    IMOD
+    UDIV
+    UMOD
+    AND
+    OR
+    XOR
+    SHL
+    SHR
+    SAR
+    NEG
+    NOT
+    LNOT
+    TO_BOOL
+    TRUNC
+    CMP
+    LABEL
+    JMP
+    BRZ
+    BRNZ
+    CALL_FN
+    CALL_EXT
+    CALL_IND
+    RET
+
+pub enum IrCondition:
+    EQ
+    NE
+    LT
+    LE
+    GT
+    GE
+    ULT
+    ULE
+    UGT
+    UGE
+
+pub struct IrInst:
+    op: IrOp
+    dst: i64
+    src1: i64
+    src2: i64
+    imm: i64
+    aux: i64
+    arg_start: i64
+    arg_count: i64
+
+pub struct IrExtern:
+    id: i64
+    dll_name: *u8
+    symbol_name: *u8
+    pe_import: *pe64::PeImport
+
+pub struct IrGlobal:
+    id: i64
+    name: *u8
+    size: i64
+    align: i64
+    has_init: bool
+    init_value: i64
+    data_offset: i64
+
+pub struct IrRData:
+    id: i64
+    data_ptr: *u8
+    byte_length: i64
+    rdata_offset: i64
+
+pub struct IrVTable:
+    id: i64
+    fn_start: i64
+    fn_count: i64
+    rdata_offset: i64
+
+pub struct IrFunc:
+    id: i64
+    name: *u8
+    param_count: i64
+    stack_bytes: i64
+    vreg_count: i64
+    label_count: i64
+    inst_start: i64
+    inst_count: i64
+    text_offset: i64
+
+pub func fitsI32(value: i64) -> bool = value >= -2147483648 && value <= 2147483647
+
+pub object IrProgram:
+    public:
+        instructions: *IrInst
+        instruction_count: i64
+        call_args: *i64
+        call_arg_count: i64
+        functions: *IrFunc
+        function_count: i64
+        externs: *IrExtern
+        extern_count: i64
+        globals: *IrGlobal
+        global_count: i64
+        rdatas: *IrRData
+        rdata_count: i64
+        vtables: *IrVTable
+        vtable_count: i64
+        vtable_fns: *i64
+        vtable_fn_count: i64
+        entry_fn_id: i64
+        exit_extern_id: i64
+        current_function: *IrFunc
+
+        func create(allocator: alloc::IAllocator, diagnostics: *diag::DiagnosticBag) -> IrProgram:
+            return IrProgram {
+                instructions: allocator.allocate(IR_MAX_INSTS * sizeof(IrInst)) cast *IrInst,
+                instruction_count: 0,
+                call_args: allocator.allocate(IR_MAX_CALL_ARGS * 8) cast *i64,
+                call_arg_count: 0,
+                functions: allocator.allocate(IR_MAX_FUNCS * sizeof(IrFunc)) cast *IrFunc,
+                function_count: 0,
+                externs: allocator.allocate(IR_MAX_EXTERNS * sizeof(IrExtern)) cast *IrExtern,
+                extern_count: 0,
+                globals: allocator.allocate(IR_MAX_GLOBALS * sizeof(IrGlobal)) cast *IrGlobal,
+                global_count: 0,
+                rdatas: allocator.allocate(IR_MAX_RDATA * sizeof(IrRData)) cast *IrRData,
+                rdata_count: 0,
+                vtables: allocator.allocate(IR_MAX_VTABLES * sizeof(IrVTable)) cast *IrVTable,
+                vtable_count: 0,
+                vtable_fns: allocator.allocate(IR_MAX_VT_FNS * 8) cast *i64,
+                vtable_fn_count: 0,
+                entry_fn_id: -1,
+                exit_extern_id: -1,
+                current_function: null,
+                diagnostics: diagnostics
+            }
+
+        func addExtern(var self, dll_name: *u8, symbol_name: *u8) -> i64:
+            for index in 0..self.extern_count:
+                if str::equals(self.externs[index].symbol_name, symbol_name):
+                    return index
+            if self.extern_count >= IR_MAX_EXTERNS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR extern limit exceeded")
+                return 0
+            val id = self.extern_count
+            self.extern_count += 1
+            val entry = &self.externs[id]
+            entry.id          = id
+            entry.dll_name    = dll_name
+            entry.symbol_name = symbol_name
+            entry.pe_import   = null
+            return id
+
+        func addGlobal(var self, name: *u8, size: i64, align: i64, has_init: bool, init_value: i64) -> i64:
+            if self.global_count >= IR_MAX_GLOBALS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR global limit exceeded")
+                return 0
+            val id = self.global_count
+            self.global_count += 1
+            val entry = &self.globals[id]
+            entry.id          = id
+            entry.name        = name
+            entry.size        = size
+            entry.align       = align < 1 ? 1 : align
+            entry.has_init    = has_init
+            entry.init_value  = init_value
+            entry.data_offset = 0
+            return id
+
+        func addRData(var self, data_ptr: *u8, byte_length: i64) -> i64:
+            if self.rdata_count >= IR_MAX_RDATA:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR rdata limit exceeded")
+                return 0
+            val id = self.rdata_count
+            self.rdata_count += 1
+            val entry = &self.rdatas[id]
+            entry.id           = id
+            entry.data_ptr     = data_ptr
+            entry.byte_length  = byte_length
+            entry.rdata_offset = 0
+            return id
+
+        func addVTable(var self, fn_ids: *i64, count: i64) -> i64:
+            if self.vtable_count >= IR_MAX_VTABLES || self.vtable_fn_count + count > IR_MAX_VT_FNS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR vtable limit exceeded")
+                return 0
+            val id = self.vtable_count
+            self.vtable_count += 1
+            val start = self.vtable_fn_count
+            for index in 0..count:
+                self.vtable_fns[start + index] = fn_ids[index]
+            self.vtable_fn_count = start + count
+            val entry = &self.vtables[id]
+            entry.id           = id
+            entry.fn_start     = start
+            entry.fn_count     = count
+            entry.rdata_offset = 0
+            return id
+
+        func addFunction(var self, name: *u8, param_count: i64) -> i64:
+            if self.function_count >= IR_MAX_FUNCS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR function limit exceeded")
+                return 0
+            val id = self.function_count
+            self.function_count += 1
+            val func_entry = &self.functions[id]
+            func_entry.id          = id
+            func_entry.name        = name
+            func_entry.param_count = param_count
+            func_entry.stack_bytes = 0
+            func_entry.vreg_count  = 0
+            func_entry.label_count = 0
+            func_entry.inst_start  = 0
+            func_entry.inst_count  = 0
+            func_entry.text_offset = 0
+            return id
+
+        func beginFunction(var self, func_id: i64):
+            val func_entry = &self.functions[func_id]
+            func_entry.inst_start = self.instruction_count
+            func_entry.inst_count = 0
+            self.current_function = func_entry
+
+        func endFunction(var self):
+            val func_entry = self.current_function
+            func_entry.inst_count = self.instruction_count - func_entry.inst_start
+            self.current_function = null
+
+        func newVReg(var self) -> i64:
+            val func_entry = self.current_function
+            val vreg = func_entry.vreg_count
+            func_entry.vreg_count = vreg + 1
+            return vreg
+
+        func newLabel(var self) -> i64:
+            val func_entry = self.current_function
+            val label_id = func_entry.label_count
+            func_entry.label_count = label_id + 1
+            return label_id
+
+        func allocateStack(var self, byte_size: i64) -> i64:
+            val func_entry = self.current_function
+            val offset = func_entry.stack_bytes
+            val aligned_size = mem::alignUp(byte_size < 8 ? 8 : byte_size, 8)
+            func_entry.stack_bytes = offset + aligned_size
+            return offset
+
+        func emitRaw(var self, op: IrOp, dst: i64, src1: i64, src2: i64, imm: i64, aux: i64) -> *IrInst:
+            if self.instruction_count >= IR_MAX_INSTS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR instruction limit exceeded")
+                return &self.instructions[IR_MAX_INSTS - 1]
+            val inst = &self.instructions[self.instruction_count]
+            self.instruction_count += 1
+            inst.op        = op
+            inst.dst       = dst
+            inst.src1      = src1
+            inst.src2      = src2
+            inst.imm       = imm
+            inst.aux       = aux
+            inst.arg_start = 0
+            inst.arg_count = 0
+            return inst
+
+        func emitConst(var self, value: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::CONST, dst, -1, -1, value, 0)
+            return dst
+
+        func emitMov(var self, dst: i64, src: i64):
+            if dst == src:
+                return
+            self.emitRaw(IrOp::MOV, dst, src, -1, 0, 0)
+
+        func emitParam(var self, dst: i64, param_index: i64):
+            self.emitRaw(IrOp::PARAM, dst, -1, -1, 0, param_index)
+
+        func emitAddrLocal(var self, offset: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ADDR_LOCAL, dst, -1, -1, offset, 0)
+            return dst
+
+        func emitAddrGlobal(var self, global_id: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ADDR_GLOBAL, dst, -1, -1, 0, global_id)
+            return dst
+
+        func emitAddrRData(var self, rdata_id: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ADDR_RDATA, dst, -1, -1, 0, rdata_id)
+            return dst
+
+        func emitAddrFn(var self, fn_id: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ADDR_FN, dst, -1, -1, 0, fn_id)
+            return dst
+
+        func emitAddrVTable(var self, vtable_id: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ADDR_VTABLE, dst, -1, -1, 0, vtable_id)
+            return dst
+
+        func emitLoad(var self, ptr_vreg: i64, width: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::LOAD, dst, ptr_vreg, -1, 0, width)
+            return dst
+
+        func emitStore(var self, ptr_vreg: i64, val_vreg: i64, width: i64):
+            self.emitRaw(IrOp::STORE, -1, ptr_vreg, val_vreg, 0, width)
+
+        func emitCopy(var self, dst_ptr: i64, src_ptr: i64, byte_length: i64):
+            if byte_length <= 0:
+                return
+            self.emitRaw(IrOp::COPY_BYTES, -1, dst_ptr, src_ptr, byte_length, 0)
+
+        func emitZero(var self, dst_ptr: i64, byte_length: i64):
+            if byte_length <= 0:
+                return
+            self.emitRaw(IrOp::ZERO_BYTES, -1, dst_ptr, -1, byte_length, 0)
+
+        func emitBinOp(var self, op: IrOp, src1: i64, src2: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(op, dst, src1, src2, 0, 0)
+            return dst
+
+        func emitAddImm(var self, src1: i64, imm: i64) -> i64:
+            if imm == 0:
+                return src1
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ADD_IMM, dst, src1, -1, imm, 0)
+            return dst
+
+        func emitUnOp(var self, op: IrOp, src1: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(op, dst, src1, -1, 0, 0)
+            return dst
+
+        func emitTrunc(var self, dst: i64, src1: i64, width: i64):
+            self.emitRaw(IrOp::TRUNC, dst, src1, -1, 0, width)
+
+        func emitCmp(var self, condition: IrCondition, src1: i64, src2: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::CMP, dst, src1, src2, 0, condition cast i64)
+            return dst
+
+        func emitLabel(var self, label_id: i64):
+            self.emitRaw(IrOp::LABEL, -1, -1, -1, 0, label_id)
+
+        func emitJmp(var self, label_id: i64):
+            self.emitRaw(IrOp::JMP, -1, -1, -1, 0, label_id)
+
+        func emitBrZ(var self, cond_vreg: i64, label_id: i64):
+            self.emitRaw(IrOp::BRZ, -1, cond_vreg, -1, 0, label_id)
+
+        func emitBrNZ(var self, cond_vreg: i64, label_id: i64):
+            self.emitRaw(IrOp::BRNZ, -1, cond_vreg, -1, 0, label_id)
+
+        func emitRet(var self, val_vreg: i64):
+            self.emitRaw(IrOp::RET, -1, val_vreg, -1, 0, 0)
+
+        func emitCall(var self, is_extern: bool, target_id: i64, dst: i64, args: *i64, arg_count: i64):
+            if self.call_arg_count + arg_count > IR_MAX_CALL_ARGS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR call argument pool exceeded")
+                return
+            val start = self.call_arg_count
+            for index in 0..arg_count:
+                self.call_args[start + index] = args[index]
+            self.call_arg_count = start + arg_count
+            val op = is_extern ? IrOp::CALL_EXT : IrOp::CALL_FN
+            val inst = self.emitRaw(op, dst, -1, -1, 0, target_id)
+            inst.arg_start = start
+            inst.arg_count = arg_count
+
+        func emitCallInd(var self, fn_vreg: i64, dst: i64, args: *i64, arg_count: i64):
+            if self.call_arg_count + arg_count > IR_MAX_CALL_ARGS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR call argument pool exceeded")
+                return
+            val start = self.call_arg_count
+            for index in 0..arg_count:
+                self.call_args[start + index] = args[index]
+            self.call_arg_count = start + arg_count
+            val inst = self.emitRaw(IrOp::CALL_IND, dst, fn_vreg, -1, 0, 0)
+            inst.arg_start = start
+            inst.arg_count = arg_count
+
+    private:
+        diagnostics: *diag::DiagnosticBag
+
+pub object IrOptimizer:
+    public:
+        func create(allocator: alloc::IAllocator) -> IrOptimizer:
+            return IrOptimizer { allocator: allocator }
+
+        func optimizeProgram(var self, program: *IrProgram):
+            for index in 0..program.function_count:
+                self.optimizeFunction(program, &program.functions[index])
+
+    private:
+        allocator: alloc::IAllocator
+
+        func isPureDceOp(op: IrOp) -> bool:
+            return match op:
+                IrOp::CONST       => true
+                IrOp::MOV         => true
+                IrOp::ADDR_LOCAL  => true
+                IrOp::ADDR_GLOBAL => true
+                IrOp::ADDR_RDATA  => true
+                IrOp::ADDR_FN     => true
+                IrOp::ADDR_VTABLE => true
+                IrOp::ADD         => true
+                IrOp::ADD_IMM     => true
+                IrOp::SUB         => true
+                IrOp::MUL         => true
+                IrOp::AND         => true
+                IrOp::OR          => true
+                IrOp::XOR         => true
+                IrOp::SHL         => true
+                IrOp::SHR         => true
+                IrOp::SAR         => true
+                IrOp::NEG         => true
+                IrOp::NOT         => true
+                IrOp::LNOT        => true
+                IrOp::TO_BOOL     => true
+                IrOp::TRUNC       => true
+                IrOp::CMP         => true
+                _                 => false
+
+        func optimizeFunction(var self, program: *IrProgram, func_entry: *IrFunc):
+            val vreg_count = func_entry.vreg_count
+            val inst_count = func_entry.inst_count
+            if vreg_count <= 0 || inst_count <= 0:
+                return
+
+            val def_count = self.allocator.allocate(vreg_count * 8) cast *i64
+            val is_const  = self.allocator.allocate(vreg_count)
+            val const_val = self.allocator.allocate(vreg_count * 8) cast *i64
+            val use_count = self.allocator.allocate(vreg_count * 8) cast *i64
+
+            for index in 0..inst_count:
+                val inst = &program.instructions[func_entry.inst_start + index]
+                if inst.dst >= 0:
+                    def_count[inst.dst] += 1
+
+            for index in 0..inst_count:
+                val inst = &program.instructions[func_entry.inst_start + index]
+                val op = inst.op
+                val dst = inst.dst
+
+                if op == IrOp::CONST:
+                    if dst >= 0 && def_count[dst] == 1:
+                        is_const[dst]  = 1
+                        const_val[dst] = inst.imm
+                elif op == IrOp::MOV:
+                    if dst == inst.src1:
+                        inst.op   = IrOp::NOP
+                        inst.dst  = -1
+                        inst.src1 = -1
+                    elif dst >= 0 && def_count[dst] == 1 && is_const[inst.src1] != 0:
+                        inst.op        = IrOp::CONST
+                        inst.imm       = const_val[inst.src1]
+                        inst.src1      = -1
+                        is_const[dst]  = 1
+                        const_val[dst] = inst.imm
+                elif op == IrOp::ADD_IMM:
+                    if inst.imm == 0:
+                        if dst == inst.src1:
+                            inst.op   = IrOp::NOP
+                            inst.dst  = -1
+                            inst.src1 = -1
+                        else:
+                            inst.op = IrOp::MOV
+                    elif dst >= 0 && def_count[dst] == 1 && is_const[inst.src1] != 0:
+                        val folded = const_val[inst.src1] + inst.imm
+                        inst.op        = IrOp::CONST
+                        inst.imm       = folded
+                        inst.src1      = -1
+                        is_const[dst]  = 1
+                        const_val[dst] = folded
+                elif op == IrOp::NEG || op == IrOp::NOT || op == IrOp::LNOT || op == IrOp::TO_BOOL || op == IrOp::TRUNC:
+                    if dst >= 0 && def_count[dst] == 1 && is_const[inst.src1] != 0:
+                        val operand = const_val[inst.src1]
+                        val folded = match op:
+                            IrOp::NEG     => -operand
+                            IrOp::NOT     => ~operand
+                            IrOp::LNOT    => operand == 0 ? 1 : 0
+                            IrOp::TO_BOOL => operand != 0 ? 1 : 0
+                            IrOp::TRUNC   =>
+                                if inst.aux == 1:
+                                    operand & 0xFF
+                                elif inst.aux == 2:
+                                    operand & 0xFFFF
+                                elif inst.aux == 4:
+                                    operand & 0xFFFFFFFF
+                                else:
+                                    operand
+                            _             => operand
+                        inst.op        = IrOp::CONST
+                        inst.imm       = folded
+                        inst.src1      = -1
+                        is_const[dst]  = 1
+                        const_val[dst] = folded
+                elif (op == IrOp::ADD || op == IrOp::SUB || op == IrOp::MUL ||
+                      op == IrOp::AND || op == IrOp::OR || op == IrOp::XOR ||
+                      op == IrOp::SHL || op == IrOp::SHR || op == IrOp::SAR):
+                    val left_const  = is_const[inst.src1] != 0
+                    val right_const = is_const[inst.src2] != 0
+                    if dst >= 0 && def_count[dst] == 1 && left_const && right_const:
+                        val lhs = const_val[inst.src1]
+                        val rhs = const_val[inst.src2]
+                        val folded = match op:
+                            IrOp::ADD => lhs + rhs
+                            IrOp::SUB => lhs - rhs
+                            IrOp::MUL => lhs * rhs
+                            IrOp::AND => lhs & rhs
+                            IrOp::OR  => lhs | rhs
+                            IrOp::XOR => lhs ^ rhs
+                            IrOp::SHL => lhs << (rhs & 63)
+                            IrOp::SHR => ((lhs cast u64) >> ((rhs & 63) cast u64)) cast i64
+                            IrOp::SAR => lhs >> (rhs & 63)
+                            _         => 0
+                        inst.op        = IrOp::CONST
+                        inst.imm       = folded
+                        inst.src1      = -1
+                        inst.src2      = -1
+                        is_const[dst]  = 1
+                        const_val[dst] = folded
+                    elif op == IrOp::ADD && right_const && fitsI32(const_val[inst.src2]):
+                        val imm = const_val[inst.src2]
+                        inst.src2 = -1
+                        if imm == 0:
+                            inst.op = IrOp::MOV
+                        else:
+                            inst.op  = IrOp::ADD_IMM
+                            inst.imm = imm
+                    elif op == IrOp::ADD && left_const && fitsI32(const_val[inst.src1]):
+                        val imm = const_val[inst.src1]
+                        inst.src1 = inst.src2
+                        inst.src2 = -1
+                        if imm == 0:
+                            inst.op = IrOp::MOV
+                        else:
+                            inst.op  = IrOp::ADD_IMM
+                            inst.imm = imm
+                    elif op == IrOp::SUB && right_const && fitsI32(-const_val[inst.src2]):
+                        val imm = -const_val[inst.src2]
+                        inst.src2 = -1
+                        if imm == 0:
+                            inst.op = IrOp::MOV
+                        else:
+                            inst.op  = IrOp::ADD_IMM
+                            inst.imm = imm
+
+            for pass in 0..2:
+                for vi in 0..vreg_count:
+                    use_count[vi] = 0
+                for index in 0..inst_count:
+                    val inst = &program.instructions[func_entry.inst_start + index]
+                    if inst.op != IrOp::NOP:
+                        if inst.src1 >= 0:
+                            use_count[inst.src1] += 1
+                        if inst.src2 >= 0:
+                            use_count[inst.src2] += 1
+                        if inst.op == IrOp::CALL_FN || inst.op == IrOp::CALL_EXT || inst.op == IrOp::CALL_IND:
+                            for arg_idx in 0..inst.arg_count:
+                                val arg_vreg = program.call_args[inst.arg_start + arg_idx]
+                                if arg_vreg >= 0:
+                                    use_count[arg_vreg] += 1
+                for index in 0..inst_count:
+                    val inst = &program.instructions[func_entry.inst_start + index]
+                    if inst.dst >= 0 && use_count[inst.dst] == 0 && IrOptimizer::isPureDceOp(inst.op):
+                        inst.op   = IrOp::NOP
+                        inst.dst  = -1
+                        inst.src1 = -1
+                        inst.src2 = -1
+
+            var write_idx = 0
+            for index in 0..inst_count:
+                val src_inst = &program.instructions[func_entry.inst_start + index]
+                if src_inst.op != IrOp::NOP:
+                    if write_idx != index:
+                        val dst_inst = &program.instructions[func_entry.inst_start + write_idx]
+                        *dst_inst = *src_inst
+                    write_idx += 1
+            func_entry.inst_count = write_idx

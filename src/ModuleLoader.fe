@@ -1,0 +1,319 @@
+module compiler::moduleLoader
+
+import std::win
+import std::alloc
+import std::str
+import std::fs
+import compiler::diagnostics as diag
+import compiler::lexer as lex
+import compiler::ast
+import compiler::parser
+
+struct ModFileEntry:
+    mod_name: *u8
+    file_path: *u8
+    mtime: u64
+    next: *ModFileEntry
+
+struct ModCacheEntry:
+    mtime: u64
+    mod_name: *u8
+    file_path: *u8
+    next: *ModCacheEntry
+
+pub object ModuleLoader:
+    public:
+        func create(allocator: alloc::IAllocator, ast_ctx: *ast::AstContext, diagnostics: *diag::DiagnosticBag, include_dirs: **u8, include_dir_count: i64, mod_cache_path: *u8) -> ModuleLoader:
+            return ModuleLoader {
+                allocator: allocator,
+                ast_ctx: ast_ctx,
+                diagnostics: diagnostics,
+                include_dirs: include_dirs,
+                include_dir_count: include_dir_count,
+                mod_cache_path: mod_cache_path,
+                mod_files: null,
+                mod_cache: null,
+                mod_cache_dirty: false,
+                mod_index_built: false
+            }
+
+        func loadProgram(var self, entry_path: *u8) -> void ! diag::CompilerError:
+            self.ast_ctx.modules     = null
+            self.ast_ctx.root_module = self.ast_ctx.createModule("main")
+
+            var lexer = lex::Lexer::create(self.allocator, self.diagnostics)
+            self.lexAndParseInto(&lexer, entry_path, self.ast_ctx.root_module)? escape
+
+            var current_mod = self.ast_ctx.modules
+            while current_mod != null:
+                var imp = current_mod.imports
+                while imp != null:
+                    val existing = self.ast_ctx.findLoadedModule(imp.mod_name)
+                    if existing != null:
+                        imp.target = existing
+                    else:
+                        self.ensureModuleIndex(entry_path)
+                        var found_any = false
+                        var entry = self.mod_files
+                        while entry != null:
+                            if str::equals(entry.mod_name, imp.mod_name):
+                                found_any = true
+                                break
+                            entry = entry.next
+                        if !found_any:
+                            self.diagnostics.reportError(diag::ErrorPhase::MODULE_LOADER, imp.file_path, imp.line, "unknown module in import")
+                            imp = imp.next
+                            continue
+
+                        val new_mod = self.ast_ctx.createModule(imp.mod_name)
+                        imp.target = new_mod
+
+                        entry = self.mod_files
+                        while entry != null:
+                            if str::equals(entry.mod_name, imp.mod_name):
+                                self.lexAndParseInto(&lexer, entry.file_path, new_mod)? escape
+                            entry = entry.next
+                    imp = imp.next
+                current_mod = current_mod.next
+
+            if self.diagnostics.hasErrors():
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::MODULE_LOADER, "frontend failed with errors")
+            return
+
+    private:
+        allocator: alloc::IAllocator
+        ast_ctx: *ast::AstContext
+        diagnostics: *diag::DiagnosticBag
+        include_dirs: **u8
+        include_dir_count: i64
+        mod_cache_path: *u8
+        mod_files: *ModFileEntry
+        mod_cache: *ModCacheEntry
+        mod_cache_dirty: bool
+        mod_index_built: bool
+
+        func lexAndParseInto(var self, lexer: *lex::Lexer, file_path: *u8, target_mod: *ast::Module) -> void ! diag::CompilerError:
+            lexer.tokenizeFile(file_path)? escape
+            if self.diagnostics.hasErrors():
+                return
+            var p = parser::Parser::create(lexer.tokens, lexer.token_count, self.ast_ctx, self.diagnostics)
+            p.parseFileIntoModule(target_mod)? escape
+            return
+
+        func loadCache(var self):
+            self.mod_cache       = null
+            self.mod_cache_dirty = false
+            if self.mod_cache_path == null:
+                return
+            val content = fs::readFileWith(self.allocator, self.mod_cache_path) catch _ => return
+            val src = content.data
+            val flen = content.length
+            var pos = 0
+            while pos < flen:
+                while pos < flen && (src[pos] == '\r' || src[pos] == '\n'):
+                    pos += 1
+                if pos >= flen:
+                    break
+                var mtime: u64 = 0
+                while pos < flen && src[pos] >= '0' && src[pos] <= '9':
+                    mtime = mtime * 10 + ((src[pos] - '0') cast u64)
+                    pos += 1
+                if pos >= flen || src[pos] != '|':
+                    while pos < flen && src[pos] != '\n':
+                        pos += 1
+                    continue
+                pos += 1
+                val m_start = pos
+                while pos < flen && src[pos] != '|' && src[pos] != '\n':
+                    pos += 1
+                if pos >= flen || src[pos] != '|':
+                    while pos < flen && src[pos] != '\n':
+                        pos += 1
+                    continue
+                val mname = str::duplicateSliceWith(self.allocator, &src[m_start], pos - m_start)
+                pos += 1
+                val p_start = pos
+                while pos < flen && src[pos] != '\r' && src[pos] != '\n':
+                    pos += 1
+                val fpath = str::duplicateSliceWith(self.allocator, &src[p_start], pos - p_start)
+                val ce = self.allocator.allocate(sizeof(ModCacheEntry)) cast *ModCacheEntry
+                ce.mtime     = mtime
+                ce.mod_name  = mname
+                ce.file_path = fpath
+                ce.next      = self.mod_cache
+                self.mod_cache = ce
+
+        func lookupCache(self, path: *u8, mtime: u64, out_hit: *bool) -> *u8:
+            var ce = self.mod_cache
+            while ce != null:
+                if ce.mtime == mtime && str::equalsIgnoreCase(ce.file_path, path):
+                    *out_hit = true
+                    return str::equals(ce.mod_name, "-") ? null : ce.mod_name
+                ce = ce.next
+            *out_hit = false
+            return null
+
+        func saveCache(var self):
+            if self.mod_cache_path == null || !self.mod_cache_dirty:
+                return
+            var buffer = alloc::ByteBuffer::create(self.allocator, 65536)
+            var entry = self.mod_files
+            while entry != null:
+                buffer.writeU64Decimal(entry.mtime)
+                buffer.writeByte('|')
+                buffer.writeCString(entry.mod_name != null ? entry.mod_name : "-")
+                buffer.writeByte('|')
+                buffer.writeCString(entry.file_path)
+                buffer.writeByte('\n')
+                entry = entry.next
+            fs::writeFile(self.mod_cache_path, buffer.data(), buffer.length()) catch _ => return
+
+        func isIdentStart(ch: u8) -> bool = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+        func isIdentCont(ch: u8) -> bool = ModuleLoader::isIdentStart(ch) || (ch >= '0' && ch <= '9')
+
+        func skipWsAndComments(src: *u8, var pos: i64) -> i64:
+            while true:
+                val ch = src[pos]
+                if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n':
+                    pos += 1
+                    continue
+                if ch == '/' && src[pos + 1] == '/':
+                    pos += 2
+                    while src[pos] != 0 && src[pos] != '\n':
+                        pos += 1
+                    continue
+                if ch == '/' && src[pos + 1] == '*':
+                    var depth = 1
+                    pos += 2
+                    while src[pos] != 0 && depth > 0:
+                        if src[pos] == '/' && src[pos + 1] == '*':
+                            depth += 1
+                            pos += 2
+                        elif src[pos] == '*' && src[pos + 1] == '/':
+                            depth -= 1
+                            pos += 2
+                        else:
+                            pos += 1
+                    continue
+                break
+            return pos
+
+        func peekModuleHeader(var self, path: *u8) -> *u8:
+            val content = fs::readFileWith(self.allocator, path) catch _ => return null
+            val src = content.data
+            var pos = ModuleLoader::skipWsAndComments(src, 0)
+            if (src[pos] != 'm' || src[pos + 1] != 'o' || src[pos + 2] != 'd' ||
+                src[pos + 3] != 'u' || src[pos + 4] != 'l' || src[pos + 5] != 'e'):
+                return null
+            if ModuleLoader::isIdentCont(src[pos + 6]):
+                return null
+            pos += 6
+            pos = ModuleLoader::skipWsAndComments(src, pos)
+            if !ModuleLoader::isIdentStart(src[pos]):
+                return null
+            val s0 = pos
+            while ModuleLoader::isIdentCont(src[pos]):
+                pos += 1
+            var full = str::duplicateSliceWith(self.allocator, &src[s0], pos - s0)
+            while true:
+                val after = ModuleLoader::skipWsAndComments(src, pos)
+                if src[after] == ':' && src[after + 1] == ':':
+                    pos = ModuleLoader::skipWsAndComments(src, after + 2)
+                    if !ModuleLoader::isIdentStart(src[pos]):
+                        break
+                    val seg_start = pos
+                    while ModuleLoader::isIdentCont(src[pos]):
+                        pos += 1
+                    val seg = str::duplicateSliceWith(self.allocator, &src[seg_start], pos - seg_start)
+                    full = str::joinWithSeparator(full, "::", seg)
+                else:
+                    break
+            return full
+
+        func isFileAlreadyIndexed(self, path: *u8) -> bool:
+            var entry = self.mod_files
+            while entry != null:
+                if str::equalsIgnoreCase(entry.file_path, path):
+                    return true
+                entry = entry.next
+            return false
+
+        func addIndexedFile(var self, mod_name: *u8, file_path: *u8, mtime: u64):
+            if self.isFileAlreadyIndexed(file_path):
+                return
+            val entry = self.allocator.allocate(sizeof(ModFileEntry)) cast *ModFileEntry
+            entry.mod_name  = mod_name
+            entry.file_path = file_path
+            entry.mtime     = mtime
+            entry.next      = null
+            if self.mod_files == null:
+                self.mod_files = entry
+            else:
+                var tail = self.mod_files
+                while tail.next != null:
+                    tail = tail.next
+                tail.next = entry
+
+        func scanDirectory(var self, dir: *u8, depth: i64):
+            if depth > 8:
+                return
+            val pattern = fs::pathJoin(dir, "*")
+            val find_data = self.allocator.allocate(320)
+            val handle = win::FindFirstFileA(pattern, find_data)
+            if (handle cast i64) == -1:
+                return
+            while true:
+                val attrs = *(find_data cast *u32)
+                val name  = &find_data[44]
+                if !str::equals(name, ".") && !str::equals(name, ".."):
+                    if (attrs & win::FILE_ATTRIBUTE_DIRECTORY) != 0:
+                        if !str::equals(name, "build") && !str::equals(name, "archive") && !str::equals(name, ".git") && !str::equals(name, ".vscode"):
+                            val sub = str::joinWithSeparator(dir, "\\", name)
+                            self.scanDirectory(sub, depth + 1)
+                    elif str::endsWith(name, ".fe"):
+                        val full = str::joinWithSeparator(dir, "\\", name)
+                        val mt = fs::fileModifiedTime(full)
+                        var hit = false
+                        var mname = self.lookupCache(full, mt, &hit)
+                        if !hit:
+                            mname = self.peekModuleHeader(full)
+                            self.mod_cache_dirty = true
+                        if mname != null:
+                            self.addIndexedFile(mname, full, mt)
+                if win::FindNextFileA(handle, find_data) == 0:
+                    break
+            win::FindClose(handle)
+
+        func hasModuleIndexed(self, mod_name: *u8) -> bool:
+            var entry = self.mod_files
+            while entry != null:
+                if str::equals(entry.mod_name, mod_name):
+                    return true
+                entry = entry.next
+            return false
+
+        func ensureModuleIndex(var self, entry_path: *u8):
+            if self.mod_index_built:
+                return
+            self.mod_index_built = true
+            self.loadCache()
+            self.scanDirectory(fs::pathDirectoryName(entry_path), 0)
+            for idx in 0..self.include_dir_count:
+                self.scanDirectory(self.include_dirs[idx], 0)
+            if !self.hasModuleIndexed("std::win"):
+                if fs::directoryExists("std"):
+                    self.scanDirectory("std", 0)
+                else:
+                    val exe_buf = self.allocator.allocate(512)
+                    val exe_len = win::GetModuleFileNameA(null, exe_buf, 511)
+                    if exe_len > 0:
+                        exe_buf[exe_len cast i64] = 0
+                        val exe_dir = fs::pathDirectoryName(exe_buf)
+                        val cand1 = str::joinWithSeparator(exe_dir, "\\", "std")
+                        if fs::directoryExists(cand1):
+                            self.scanDirectory(cand1, 0)
+                        else:
+                            val cand2 = str::joinWithSeparator(fs::pathDirectoryName(exe_dir), "\\", "std")
+                            if fs::directoryExists(cand2):
+                                self.scanDirectory(cand2, 0)
+            self.saveCache()

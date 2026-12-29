@@ -1,0 +1,893 @@
+module compiler::irLower
+
+import std::alloc
+import std::str
+import compiler::diagnostics as diag
+import compiler::lexer as lex
+import compiler::ast
+import compiler::ir
+
+const MAX_LOOPS: i64 = 64
+
+struct LoopLabels:
+    continue_label: i64
+    break_label: i64
+
+pub object IrLowerer:
+    public:
+        func create(allocator: alloc::IAllocator, ast_ctx: *ast::AstContext, program: *ir::IrProgram, diagnostics: *diag::DiagnosticBag) -> IrLowerer:
+            return IrLowerer {
+                allocator: allocator,
+                ast_ctx: ast_ctx,
+                program: program,
+                diagnostics: diagnostics,
+                loops: allocator.allocate(MAX_LOOPS * sizeof(LoopLabels)) cast *LoopLabels,
+                loop_depth: 0,
+                current_fn: null,
+                sret_vreg: -1
+            }
+
+        func lowerProgram(var self) -> void ! diag::CompilerError:
+            self.program.exit_extern_id = self.program.addExtern("kernel32.dll", "ExitProcess")
+
+            var m = self.ast_ctx.modules
+            while m != null:
+                var xd = m.externs
+                while xd != null:
+                    xd.ir_id = self.program.addExtern(xd.dll_name, xd.name)
+                    xd = xd.next
+                m = m.next
+
+            m = self.ast_ctx.modules
+            while m != null:
+                var gd = m.globals
+                while gd != null:
+                    val gty = gd.ty
+                    val has_init = ast::isScalarType(gty) && gd.init_expr != null
+                    val gid = self.program.addGlobal(self.qualifiedName(m, gd.name), gty.size, gty.align, has_init, gd.init_val)
+                    gd.ir_id = gid
+                    gd.var_sym.ir_global_id = gid
+                    gd = gd.next
+                m = m.next
+
+            m = self.ast_ctx.modules
+            while m != null:
+                var fd = m.fns
+                while fd != null:
+                    val pcnt = fd.param_count + (fd.has_sret ? 1 : 0)
+                    fd.ir_id = self.program.addFunction(self.qualifiedName(m, fd.name), pcnt)
+                    fd = fd.next
+                var sd = m.structs
+                while sd != null:
+                    if sd.is_object:
+                        var md = sd.methods
+                        while md != null:
+                            val pcnt = md.param_count + (md.has_sret ? 1 : 0)
+                            val mname = str::joinWithSeparator(sd.name, "::", md.name)
+                            md.ir_id = self.program.addFunction(self.qualifiedName(m, mname), pcnt)
+                            md = md.method_next
+                    sd = sd.next
+                m = m.next
+
+            var vt = self.ast_ctx.vtables
+            while vt != null:
+                val fids = self.allocator.allocate((vt.method_count > 0 ? vt.method_count : 1) * 8) cast *i64
+                for mi in 0..vt.method_count:
+                    fids[mi] = vt.methods[mi].ir_id
+                vt.ir_vt_id = self.program.addVTable(fids, vt.method_count)
+                vt = vt.next
+
+            val main_fn = IrLowerer::findFnIn(self.ast_ctx.root_module, "main")
+            if main_fn == null:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "ferrum: error: missing 'func main()'")
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IR_LOWER, "ferrum: error: missing 'func main()'")
+            self.program.entry_fn_id = main_fn.ir_id
+
+            m = self.ast_ctx.modules
+            while m != null:
+                var fd = m.fns
+                while fd != null:
+                    self.lowerFunction(fd)
+                    fd = fd.next
+                var sd = m.structs
+                while sd != null:
+                    if sd.is_object:
+                        var md = sd.methods
+                        while md != null:
+                            self.lowerFunction(md)
+                            md = md.method_next
+                    sd = sd.next
+                m = m.next
+
+            if self.diagnostics.hasErrors():
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IR_LOWER, "IR lowering failed")
+            return
+
+    private:
+        allocator: alloc::IAllocator
+        ast_ctx: *ast::AstContext
+        program: *ir::IrProgram
+        diagnostics: *diag::DiagnosticBag
+        loops: *LoopLabels
+        loop_depth: i64
+        current_fn: *ast::FnDecl
+        sret_vreg: i64
+
+        func findFnIn(m: *ast::Module, name: *u8) -> *ast::FnDecl:
+            var f = m.fns
+            while f != null:
+                if str::equals(f.name, name):
+                    return f
+                f = f.next
+            return null
+
+        func qualifiedName(self, m: *ast::Module, name: *u8) -> *u8:
+            if m == null || m == self.ast_ctx.root_module || m.name == null || str::equals(m.name, "main"):
+                return name
+            return str::joinWithSeparator(m.name, "::", name)
+
+        func assignScalarVReg(var self, dst_v: i64, val_v: i64, ty: *ast::Type):
+            val tk = ty.kind
+            if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32:
+                self.program.emitTrunc(dst_v, val_v, ty.size)
+            else:
+                self.program.emitMov(dst_v, val_v)
+
+        func genAddr(var self, ex: *ast::Expr) -> i64:
+            val k = ex.kind
+
+            if k == ast::ExprKind::IDENT:
+                val vs = ex.sym_ptr cast *ast::VarSym
+                return vs.is_global ? self.program.emitAddrGlobal(vs.ir_global_id) : self.program.emitAddrLocal(vs.ir_local_offset)
+
+            if k == ast::ExprKind::UNARY && ex.op == lex::TokenKind::STAR:
+                return self.genExpr(ex.lhs)
+
+            if k == ast::ExprKind::INDEX:
+                val v_base = self.genExpr(ex.lhs)
+                val v_idx  = self.genExpr(ex.rhs)
+                var v_off = v_idx
+                if ex.ty.size != 1:
+                    v_off = self.program.emitBinOp(ir::IrOp::MUL, v_idx, self.program.emitConst(ex.ty.size))
+                return self.program.emitBinOp(ir::IrOp::ADD, v_base, v_off)
+
+            if k == ast::ExprKind::FIELD:
+                val v_base = ex.auto_deref ? self.genExpr(ex.lhs) : self.genAddr(ex.lhs)
+                return self.program.emitAddImm(v_base, ex.int_val)
+
+            if (k == ast::ExprKind::STRUCT_LIT || k == ast::ExprKind::CALL || k == ast::ExprKind::CALL_INDIRECT ||
+                k == ast::ExprKind::IFACE_CALL || k == ast::ExprKind::BOX_IFACE ||
+                k == ast::ExprKind::IF || k == ast::ExprKind::MATCH || k == ast::ExprKind::BLOCK ||
+                k == ast::ExprKind::ENUM_VAL || k == ast::ExprKind::TRY_ESCAPE || k == ast::ExprKind::CATCH):
+                return self.genExpr(ex)
+
+            self.diagnostics.reportError(diag::ErrorPhase::IR_LOWER, ex.file_path, ex.line, "internal IR lower error: cannot take address")
+            return -1
+
+        func bindVarFromPtr(var self, vs: *ast::VarSym, v_src_ptr: i64):
+            if ast::isScalarType(vs.ty) && !vs.is_addr_taken:
+                val vv = self.program.newVReg()
+                vs.ir_vreg         = vv
+                vs.ir_local_offset = -1
+                self.assignScalarVReg(vv, self.program.emitLoad(v_src_ptr, vs.ty.size), vs.ty)
+            else:
+                val off = self.program.allocateStack(vs.ty.size)
+                vs.ir_vreg         = -1
+                vs.ir_local_offset = off
+                val v_da = self.program.emitAddrLocal(off)
+                if ast::isScalarType(vs.ty):
+                    self.program.emitStore(v_da, self.program.emitLoad(v_src_ptr, vs.ty.size), vs.ty.size)
+                else:
+                    self.program.emitCopy(v_da, v_src_ptr, vs.ty.size)
+
+        func emitEscapeVal(var self, v_err: i64, outer_ret: *ast::Type):
+            self.program.emitZero(self.sret_vreg, outer_ret.size)
+            self.program.emitStore(self.sret_vreg, self.program.emitConst(1), 8)
+            val v_dst = self.program.emitAddImm(self.sret_vreg, 8)
+            if ast::isScalarType(outer_ret.err_ty):
+                self.program.emitStore(v_dst, v_err, outer_ret.err_ty.size)
+            else:
+                self.program.emitCopy(v_dst, v_err, outer_ret.err_ty.size)
+            self.program.emitRet(self.sret_vreg)
+
+        func genSubPat(var self, pat: *ast::MatchArm, ty: *ast::Type, v_val: i64, v_ptr: i64, lbl_next: i64):
+            val pk = pat.pat_kind
+            val is_sc = ast::isScalarType(ty)
+            if pk == ast::PatKind::INT || pk == ast::PatKind::BOOL:
+                val v_eq = self.program.emitCmp(ir::IrCondition::EQ, v_val, self.program.emitConst(pat.pat_val))
+                self.program.emitBrZ(v_eq, lbl_next)
+            elif pk == ast::PatKind::VAR:
+                val vs = pat.pat_var_sym
+                if is_sc && !vs.is_addr_taken:
+                    val vv = self.program.newVReg()
+                    vs.ir_vreg         = vv
+                    vs.ir_local_offset = -1
+                    self.assignScalarVReg(vv, v_val, vs.ty)
+                else:
+                    val off = self.program.allocateStack(vs.ty.size)
+                    vs.ir_vreg         = -1
+                    vs.ir_local_offset = off
+                    val v_a = self.program.emitAddrLocal(off)
+                    if is_sc:
+                        self.program.emitStore(v_a, v_val, vs.ty.size)
+                    else:
+                        self.program.emitCopy(v_a, v_ptr, vs.ty.size)
+            elif pk == ast::PatKind::ENUM_VAR:
+                val v_tag = is_sc ? v_val : self.program.emitLoad(v_ptr, 8)
+                val v_eq = self.program.emitCmp(ir::IrCondition::EQ, v_tag, self.program.emitConst(pat.pat_val))
+                self.program.emitBrZ(v_eq, lbl_next)
+
+                var pf = pat.pat_fields
+                while pf != null:
+                    if pf.kind == ast::PatKind::INT || pf.kind == ast::PatKind::BOOL:
+                        val v_fv = self.program.emitLoad(self.program.emitAddImm(v_ptr, pf.field_offset), pf.field_ty.size)
+                        val v_pe = self.program.emitCmp(ir::IrCondition::EQ, v_fv, self.program.emitConst(pf.int_val))
+                        self.program.emitBrZ(v_pe, lbl_next)
+                    elif pf.kind == ast::PatKind::VAR:
+                        val pvs = pf.var_sym
+                        val v_fa = self.program.emitAddImm(v_ptr, pf.field_offset)
+                        self.bindVarFromPtr(pvs, v_fa)
+                    pf = pf.next
+
+        func genExpr(var self, ex: *ast::Expr) -> i64:
+            val k = ex.kind
+            val ty = ex.ty
+
+            if k == ast::ExprKind::INT || k == ast::ExprKind::BOOL || k == ast::ExprKind::SIZEOF:
+                return self.program.emitConst(ex.int_val)
+
+            if k == ast::ExprKind::NULL:
+                return self.program.emitConst(0)
+
+            if k == ast::ExprKind::STR:
+                val rid = self.program.addRData(ex.str_ptr, ex.str_len + 1)
+                return self.program.emitAddrRData(rid)
+
+            if k == ast::ExprKind::ENUM_VAL:
+                if ast::isScalarType(ty):
+                    return self.program.emitConst(ex.int_val)
+                val slot_off = self.program.allocateStack(ty.size)
+                val v_slot = self.program.emitAddrLocal(slot_off)
+                self.program.emitZero(v_slot, ty.size)
+                self.program.emitStore(v_slot, self.program.emitConst(ex.int_val), 8)
+
+                var arg = ex.lhs
+                var ef = ex.enum_var.fields
+                while arg != null:
+                    val v_faddr = self.program.emitAddImm(v_slot, ef.offset)
+                    val v_val = self.genExpr(arg)
+                    if ast::isScalarType(ef.ty):
+                        self.program.emitStore(v_faddr, v_val, ef.ty.size)
+                    else:
+                        self.program.emitCopy(v_faddr, v_val, ef.ty.size)
+                    arg = arg.next
+                    ef  = ef.next
+                return v_slot
+
+            if k == ast::ExprKind::STRUCT_LIT:
+                val slot_off = self.program.allocateStack(ty.size)
+                val v_slot = self.program.emitAddrLocal(slot_off)
+                self.program.emitZero(v_slot, ty.size)
+                var fi = ex.field_inits
+                while fi != null:
+                    val v_faddr = self.program.emitAddImm(v_slot, fi.field_offset)
+                    val v_val = self.genExpr(fi.expr)
+                    if ast::isScalarType(fi.field_ty):
+                        self.program.emitStore(v_faddr, v_val, fi.field_ty.size)
+                    else:
+                        self.program.emitCopy(v_faddr, v_val, fi.field_ty.size)
+                    fi = fi.next
+                return v_slot
+
+            if k == ast::ExprKind::IDENT:
+                if ex.sym_kind == ast::SymKind::CONST:
+                    return self.program.emitConst(ex.int_val)
+                if ex.sym_kind == ast::SymKind::FN:
+                    val fd = ex.sym_ptr cast *ast::FnDecl
+                    return self.program.emitAddrFn(fd.ir_id)
+                val vs = ex.sym_ptr cast *ast::VarSym
+                if !vs.is_global && vs.ir_vreg >= 0:
+                    if vs.is_mut:
+                        val snap = self.program.newVReg()
+                        self.program.emitMov(snap, vs.ir_vreg)
+                        return snap
+                    return vs.ir_vreg
+                val v_addr = self.genAddr(ex)
+                return ast::isScalarType(ty) ? self.program.emitLoad(v_addr, ty.size) : v_addr
+
+            if k == ast::ExprKind::INDEX || k == ast::ExprKind::FIELD:
+                val v_addr = self.genAddr(ex)
+                return ast::isScalarType(ty) ? self.program.emitLoad(v_addr, ty.size) : v_addr
+
+            if k == ast::ExprKind::UNARY:
+                val uop = ex.op
+                if uop == lex::TokenKind::AMP:
+                    return self.genAddr(ex.lhs)
+                if uop == lex::TokenKind::STAR:
+                    val v_ptr = self.genExpr(ex.lhs)
+                    return ast::isScalarType(ty) ? self.program.emitLoad(v_ptr, ty.size) : v_ptr
+                val v = self.genExpr(ex.lhs)
+                if uop == lex::TokenKind::MINUS:
+                    return self.program.emitUnOp(ir::IrOp::NEG, v)
+                if uop == lex::TokenKind::TILDE:
+                    return self.program.emitUnOp(ir::IrOp::NOT, v)
+                if uop == lex::TokenKind::BANG:
+                    return self.program.emitUnOp(ir::IrOp::LNOT, v)
+                return v
+
+            if k == ast::ExprKind::CAST:
+                val v = self.genExpr(ex.lhs)
+                val tk = ty.kind
+                if tk == ast::TypeKind::BOOL:
+                    return self.program.emitUnOp(ir::IrOp::TO_BOOL, v)
+                if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32:
+                    val d = self.program.newVReg()
+                    self.program.emitTrunc(d, v, ty.size)
+                    return d
+                return v
+
+            if k == ast::ExprKind::BINARY:
+                val bop = ex.op
+                if bop == lex::TokenKind::AND:
+                    val v_res = self.program.newVReg()
+                    val v_lhs = self.genExpr(ex.lhs)
+                    self.program.emitMov(v_res, v_lhs)
+                    val lbl_end = self.program.newLabel()
+                    self.program.emitBrZ(v_lhs, lbl_end)
+                    val v_rb = self.program.emitUnOp(ir::IrOp::TO_BOOL, self.genExpr(ex.rhs))
+                    self.program.emitMov(v_res, v_rb)
+                    self.program.emitLabel(lbl_end)
+                    return v_res
+                if bop == lex::TokenKind::OR:
+                    val v_res = self.program.newVReg()
+                    val v_lhs = self.genExpr(ex.lhs)
+                    val lbl_true = self.program.newLabel()
+                    val lbl_end  = self.program.newLabel()
+                    self.program.emitBrNZ(v_lhs, lbl_true)
+                    val v_rb = self.program.emitUnOp(ir::IrOp::TO_BOOL, self.genExpr(ex.rhs))
+                    self.program.emitMov(v_res, v_rb)
+                    self.program.emitJmp(lbl_end)
+                    self.program.emitLabel(lbl_true)
+                    self.program.emitMov(v_res, self.program.emitConst(1))
+                    self.program.emitLabel(lbl_end)
+                    return v_res
+
+                val v1 = self.genExpr(ex.lhs)
+                val v2 = self.genExpr(ex.rhs)
+
+                if bop == lex::TokenKind::EQ:
+                    return self.program.emitCmp(ir::IrCondition::EQ, v1, v2)
+                if bop == lex::TokenKind::NE:
+                    return self.program.emitCmp(ir::IrCondition::NE, v1, v2)
+
+                if bop == lex::TokenKind::LT || bop == lex::TokenKind::LE || bop == lex::TokenKind::GT || bop == lex::TokenKind::GE:
+                    val is_s = ast::isSignedType(ex.cmp_ty)
+                    if bop == lex::TokenKind::LT:
+                        return self.program.emitCmp(is_s ? ir::IrCondition::LT : ir::IrCondition::ULT, v1, v2)
+                    if bop == lex::TokenKind::LE:
+                        return self.program.emitCmp(is_s ? ir::IrCondition::LE : ir::IrCondition::ULE, v1, v2)
+                    if bop == lex::TokenKind::GT:
+                        return self.program.emitCmp(is_s ? ir::IrCondition::GT : ir::IrCondition::UGT, v1, v2)
+                    return self.program.emitCmp(is_s ? ir::IrCondition::GE : ir::IrCondition::UGE, v1, v2)
+
+                val res_s = ast::isSignedType(ty)
+                val op = match bop:
+                    lex::TokenKind::PLUS    => ir::IrOp::ADD
+                    lex::TokenKind::MINUS   => ir::IrOp::SUB
+                    lex::TokenKind::STAR    => ir::IrOp::MUL
+                    lex::TokenKind::SLASH   => res_s ? ir::IrOp::IDIV : ir::IrOp::UDIV
+                    lex::TokenKind::PERCENT => res_s ? ir::IrOp::IMOD : ir::IrOp::UMOD
+                    lex::TokenKind::AMP     => ir::IrOp::AND
+                    lex::TokenKind::PIPE    => ir::IrOp::OR
+                    lex::TokenKind::CARET   => ir::IrOp::XOR
+                    lex::TokenKind::SHL     => ir::IrOp::SHL
+                    _                       => res_s ? ir::IrOp::SAR : ir::IrOp::SHR
+                val v_r = self.program.emitBinOp(op, v1, v2)
+
+                val rtk = ty.kind
+                if rtk == ast::TypeKind::U8 || rtk == ast::TypeKind::U16 || rtk == ast::TypeKind::U32:
+                    val d = self.program.newVReg()
+                    self.program.emitTrunc(d, v_r, ty.size)
+                    return d
+                return v_r
+
+            if k == ast::ExprKind::CALL:
+                val argc = ex.int_val
+                var has_sret = false
+                if ex.sym_kind == ast::SymKind::FN:
+                    val fnd = ex.sym_ptr cast *ast::FnDecl
+                    has_sret = fnd.has_sret
+                val total = argc + (has_sret ? 1 : 0)
+                val arg_buf = self.allocator.allocate((total > 0 ? total : 1) * 8) cast *i64
+                var idx = 0
+                if has_sret:
+                    val sret_off = self.program.allocateStack(ty.size)
+                    arg_buf[0] = self.program.emitAddrLocal(sret_off)
+                    idx = 1
+                var arg = ex.lhs
+                while arg != null:
+                    arg_buf[idx] = self.genExpr(arg)
+                    idx += 1
+                    arg = arg.next
+                val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
+                if ex.sym_kind == ast::SymKind::EXTERN:
+                    val xd = ex.sym_ptr cast *ast::ExternDecl
+                    self.program.emitCall(true, xd.ir_id, dst_v, arg_buf, total)
+                else:
+                    val fd = ex.sym_ptr cast *ast::FnDecl
+                    self.program.emitCall(false, fd.ir_id, dst_v, arg_buf, total)
+                return dst_v
+
+            if k == ast::ExprKind::CALL_INDIRECT:
+                val argc = ex.int_val
+                val has_sret = !ast::isScalarType(ty) && ty.kind != ast::TypeKind::VOID
+                val total = argc + (has_sret ? 1 : 0)
+                val arg_buf = self.allocator.allocate((total > 0 ? total : 1) * 8) cast *i64
+                val v_fn = self.genExpr(ex.extra)
+                var idx = 0
+                if has_sret:
+                    val sret_off = self.program.allocateStack(ty.size)
+                    arg_buf[0] = self.program.emitAddrLocal(sret_off)
+                    idx = 1
+                var arg = ex.lhs
+                while arg != null:
+                    arg_buf[idx] = self.genExpr(arg)
+                    idx += 1
+                    arg = arg.next
+                val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
+                self.program.emitCallInd(v_fn, dst_v, arg_buf, total)
+                return dst_v
+
+            if k == ast::ExprKind::BOX_IFACE:
+                val vt = ex.sym_ptr cast *ast::VTableDecl
+                val slot_off = self.program.allocateStack(16)
+                val v_slot = self.program.emitAddrLocal(slot_off)
+                val v_data = self.genExpr(ex.lhs)
+                val v_vt   = self.program.emitAddrVTable(vt.ir_vt_id)
+                self.program.emitStore(v_slot, v_data, 8)
+                self.program.emitStore(self.program.emitAddImm(v_slot, 8), v_vt, 8)
+                return v_slot
+
+            if k == ast::ExprKind::IFACE_CALL:
+                val im = ex.sym_ptr cast *ast::IfaceMethod
+                val argc = ex.int_val
+                val has_sret = !ast::isScalarType(ty) && ty.kind != ast::TypeKind::VOID
+                val total = argc + 1 + (has_sret ? 1 : 0)
+                val arg_buf = self.allocator.allocate((total > 0 ? total : 1) * 8) cast *i64
+                val v_iface = self.genExpr(ex.extra)
+                val v_data  = self.program.emitLoad(v_iface, 8)
+                val v_vt    = self.program.emitLoad(self.program.emitAddImm(v_iface, 8), 8)
+                val v_rel   = self.program.emitLoad(self.program.emitAddImm(v_vt, im.slot_index * 8), 8)
+                val v_fn    = self.program.emitBinOp(ir::IrOp::ADD, v_vt, v_rel)
+                var idx = 0
+                if has_sret:
+                    val sret_off = self.program.allocateStack(ty.size)
+                    arg_buf[0] = self.program.emitAddrLocal(sret_off)
+                    idx = 1
+                arg_buf[idx] = v_data
+                idx += 1
+                var arg = ex.lhs
+                while arg != null:
+                    arg_buf[idx] = self.genExpr(arg)
+                    idx += 1
+                    arg = arg.next
+                val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
+                self.program.emitCallInd(v_fn, dst_v, arg_buf, total)
+                return dst_v
+
+            if k == ast::ExprKind::TRY_ESCAPE:
+                val res_ty    = ex.lhs.ty
+                val ok_ty     = ex.ty
+                val err_ty    = res_ty.err_ty
+                val outer_ret = self.current_fn.ret_ty
+                val v_res_ptr = self.genExpr(ex.lhs)
+                val v_tag     = self.program.emitLoad(v_res_ptr, 8)
+                val lbl_ok    = self.program.newLabel()
+                self.program.emitBrZ(v_tag, lbl_ok)
+
+                val v_err_src = self.program.emitAddImm(v_res_ptr, 8)
+                if ex.rhs == null:
+                    if ex.sym_ptr != null:
+                        val vt     = ex.sym_ptr cast *ast::VTableDecl
+                        val v_data = self.program.emitLoad(v_err_src, 8)
+                        val v_vt   = self.program.emitAddrVTable(vt.ir_vt_id)
+                        self.program.emitZero(self.sret_vreg, outer_ret.size)
+                        self.program.emitStore(self.sret_vreg, self.program.emitConst(1), 8)
+                        val v_dst = self.program.emitAddImm(self.sret_vreg, 8)
+                        self.program.emitStore(v_dst, v_data, 8)
+                        self.program.emitStore(self.program.emitAddImm(v_dst, 8), v_vt, 8)
+                        self.program.emitRet(self.sret_vreg)
+                    else:
+                        val v_ev = ast::isScalarType(err_ty) ? self.program.emitLoad(v_err_src, err_ty.size) : v_err_src
+                        self.emitEscapeVal(v_ev, outer_ret)
+                else:
+                    if ex.sym_ptr != null:
+                        self.bindVarFromPtr(ex.sym_ptr cast *ast::VarSym, v_err_src)
+                    val v_new_err = self.genExpr(ex.rhs)
+                    self.emitEscapeVal(v_new_err, outer_ret)
+
+                self.program.emitLabel(lbl_ok)
+                if ok_ty.kind == ast::TypeKind::VOID:
+                    return -1
+                val v_ok_src = self.program.emitAddImm(v_res_ptr, 8)
+                if ast::isScalarType(ok_ty):
+                    return self.program.emitLoad(v_ok_src, ok_ty.size)
+                val v_ok_slot = self.program.emitAddrLocal(self.program.allocateStack(ok_ty.size))
+                self.program.emitCopy(v_ok_slot, v_ok_src, ok_ty.size)
+                return v_ok_slot
+
+            if k == ast::ExprKind::CATCH:
+                val ok_ty   = ex.ty
+                val is_void = ok_ty.kind == ast::TypeKind::VOID
+                val is_agg  = !ast::isScalarType(ok_ty) && !is_void
+                var v_out   = -1
+                if is_agg:
+                    v_out = self.program.emitAddrLocal(self.program.allocateStack(ok_ty.size))
+                elif !is_void:
+                    v_out = self.program.newVReg()
+
+                val v_res_ptr = self.genExpr(ex.lhs)
+                val v_tag     = self.program.emitLoad(v_res_ptr, 8)
+                val lbl_err   = self.program.newLabel()
+                val lbl_end   = self.program.newLabel()
+                self.program.emitBrNZ(v_tag, lbl_err)
+
+                if !is_void:
+                    val v_ok_src = self.program.emitAddImm(v_res_ptr, 8)
+                    if is_agg:
+                        self.program.emitCopy(v_out, v_ok_src, ok_ty.size)
+                    else:
+                        self.program.emitMov(v_out, self.program.emitLoad(v_ok_src, ok_ty.size))
+                self.program.emitJmp(lbl_end)
+
+                self.program.emitLabel(lbl_err)
+                if ex.sym_ptr != null:
+                    self.bindVarFromPtr(ex.sym_ptr cast *ast::VarSym, self.program.emitAddImm(v_res_ptr, 8))
+                val v_body = self.genExpr(ex.rhs)
+                if !ast::exprAlwaysExits(ex.rhs):
+                    if is_agg:
+                        self.program.emitCopy(v_out, v_body, ok_ty.size)
+                    elif !is_void && v_body >= 0:
+                        self.program.emitMov(v_out, v_body)
+
+                self.program.emitLabel(lbl_end)
+                return v_out
+
+            if k == ast::ExprKind::BLOCK:
+                var st = ex.stmts
+                while st != null:
+                    self.genStmt(st)
+                    st = st.next
+                return ex.rhs != null ? self.genExpr(ex.rhs) : -1
+
+            if k == ast::ExprKind::IF:
+                val is_void = ty.kind == ast::TypeKind::VOID
+                val is_agg  = !ast::isScalarType(ty) && !is_void
+                var v_res = -1
+                if is_agg:
+                    v_res = self.program.emitAddrLocal(self.program.allocateStack(ty.size))
+                elif !is_void:
+                    v_res = self.program.newVReg()
+
+                val v_cond = self.genExpr(ex.lhs)
+                val lbl_else = self.program.newLabel()
+                self.program.emitBrZ(v_cond, lbl_else)
+
+                val v_then = self.genExpr(ex.rhs)
+                if !ast::exprAlwaysExits(ex.rhs):
+                    if is_agg:
+                        self.program.emitCopy(v_res, v_then, ty.size)
+                    elif !is_void && v_then >= 0:
+                        self.program.emitMov(v_res, v_then)
+
+                if ex.extra != null:
+                    val lbl_end = self.program.newLabel()
+                    if !ast::exprAlwaysExits(ex.rhs):
+                        self.program.emitJmp(lbl_end)
+                    self.program.emitLabel(lbl_else)
+                    val v_el = self.genExpr(ex.extra)
+                    if !ast::exprAlwaysExits(ex.extra):
+                        if is_agg:
+                            self.program.emitCopy(v_res, v_el, ty.size)
+                        elif !is_void && v_el >= 0:
+                            self.program.emitMov(v_res, v_el)
+                    self.program.emitLabel(lbl_end)
+                else:
+                    self.program.emitLabel(lbl_else)
+                return v_res
+
+            if k == ast::ExprKind::MATCH:
+                val scrut_ty   = ex.lhs.ty
+                val is_void    = ty.kind == ast::TypeKind::VOID
+                val is_agg_res = !ast::isScalarType(ty) && !is_void
+                var v_res = -1
+                if is_agg_res:
+                    v_res = self.program.emitAddrLocal(self.program.allocateStack(ty.size))
+                elif !is_void:
+                    v_res = self.program.newVReg()
+
+                val scrut_scalar = ast::isScalarType(scrut_ty)
+                var v_scrut_val = -1
+                var v_scrut_ptr = -1
+                if scrut_scalar:
+                    val v_s = self.genExpr(ex.lhs)
+                    v_scrut_val = self.program.newVReg()
+                    self.program.emitMov(v_scrut_val, v_s)
+                else:
+                    val scrut_off = self.program.allocateStack(scrut_ty.size)
+                    v_scrut_ptr = self.program.emitAddrLocal(scrut_off)
+                    self.program.emitCopy(v_scrut_ptr, self.genExpr(ex.lhs), scrut_ty.size)
+
+                val lbl_end = self.program.newLabel()
+                var arm = ex.arms
+                while arm != null:
+                    val lbl_next = self.program.newLabel()
+                    val pk = arm.pat_kind
+
+                    if pk == ast::PatKind::RESULT_OK:
+                        val v_tag = self.program.emitLoad(v_scrut_ptr, 8)
+                        self.program.emitBrNZ(v_tag, lbl_next)
+                        if arm.inner_pat != null:
+                            val v_pay = self.program.emitAddImm(v_scrut_ptr, 8)
+                            val ok_t  = scrut_ty.ok_ty
+                            val v_okv = ast::isScalarType(ok_t) ? self.program.emitLoad(v_pay, ok_t.size) : -1
+                            self.genSubPat(arm.inner_pat, ok_t, v_okv, v_pay, lbl_next)
+                    elif pk == ast::PatKind::RESULT_ERR:
+                        val v_tag = self.program.emitLoad(v_scrut_ptr, 8)
+                        self.program.emitBrZ(v_tag, lbl_next)
+                        val v_pay  = self.program.emitAddImm(v_scrut_ptr, 8)
+                        val err_t  = scrut_ty.err_ty
+                        val v_errv = ast::isScalarType(err_t) ? self.program.emitLoad(v_pay, err_t.size) : -1
+                        self.genSubPat(arm.inner_pat, err_t, v_errv, v_pay, lbl_next)
+                    else:
+                        self.genSubPat(arm, scrut_ty, v_scrut_val, v_scrut_ptr, lbl_next)
+
+                    if arm.guard != null:
+                        self.program.emitBrZ(self.genExpr(arm.guard), lbl_next)
+
+                    val v_body = self.genExpr(arm.body)
+                    if !ast::exprAlwaysExits(arm.body):
+                        if is_agg_res:
+                            self.program.emitCopy(v_res, v_body, ty.size)
+                        elif !is_void && v_body >= 0:
+                            self.program.emitMov(v_res, v_body)
+                        self.program.emitJmp(lbl_end)
+                    self.program.emitLabel(lbl_next)
+                    arm = arm.next
+
+                self.program.emitLabel(lbl_end)
+                return v_res
+
+            return -1
+
+        func compoundIrOp(op: lex::TokenKind, ty: *ast::Type) -> ir::IrOp:
+            val is_s = ast::isSignedType(ty)
+            return match op:
+                lex::TokenKind::PLUS_EQ    => ir::IrOp::ADD
+                lex::TokenKind::MINUS_EQ   => ir::IrOp::SUB
+                lex::TokenKind::STAR_EQ    => ir::IrOp::MUL
+                lex::TokenKind::SLASH_EQ   => is_s ? ir::IrOp::IDIV : ir::IrOp::UDIV
+                lex::TokenKind::PERCENT_EQ => is_s ? ir::IrOp::IMOD : ir::IrOp::UMOD
+                lex::TokenKind::AMP_EQ     => ir::IrOp::AND
+                lex::TokenKind::PIPE_EQ    => ir::IrOp::OR
+                lex::TokenKind::CARET_EQ   => ir::IrOp::XOR
+                lex::TokenKind::SHL_EQ     => ir::IrOp::SHL
+                _                          => is_s ? ir::IrOp::SAR : ir::IrOp::SHR
+
+        func genStmt(var self, st: *ast::Stmt):
+            val k = st.kind
+
+            if k == ast::StmtKind::LET:
+                val vs = st.var_sym
+                val vty = vs.ty
+                if ast::isScalarType(vty) && !vs.is_addr_taken:
+                    val vv = self.program.newVReg()
+                    vs.ir_vreg         = vv
+                    vs.ir_local_offset = -1
+                    if st.expr == null:
+                        self.program.emitMov(vv, self.program.emitConst(0))
+                    else:
+                        self.assignScalarVReg(vv, self.genExpr(st.expr), vty)
+                else:
+                    val off = self.program.allocateStack(vty.size)
+                    vs.ir_vreg         = -1
+                    vs.ir_local_offset = off
+                    val v_a = self.program.emitAddrLocal(off)
+                    if st.expr == null:
+                        self.program.emitZero(v_a, vty.size)
+                    elif ast::isScalarType(vty):
+                        self.program.emitStore(v_a, self.genExpr(st.expr), vty.size)
+                    else:
+                        self.program.emitCopy(v_a, self.genExpr(st.expr), vty.size)
+                return
+
+            if k == ast::StmtKind::ASSIGN:
+                if st.lhs.kind == ast::ExprKind::IDENT && st.lhs.sym_kind == ast::SymKind::VAR:
+                    val vs = st.lhs.sym_ptr cast *ast::VarSym
+                    if !vs.is_global && vs.ir_vreg >= 0:
+                        val v_rhs = self.genExpr(st.expr)
+                        if st.op == lex::TokenKind::ASSIGN:
+                            self.assignScalarVReg(vs.ir_vreg, v_rhs, vs.ty)
+                        else:
+                            val v_new = self.program.emitBinOp(IrLowerer::compoundIrOp(st.op, vs.ty), vs.ir_vreg, v_rhs)
+                            self.assignScalarVReg(vs.ir_vreg, v_new, vs.ty)
+                        return
+                val lty = st.lhs.ty
+                val v_addr = self.genAddr(st.lhs)
+                if st.op == lex::TokenKind::ASSIGN:
+                    val v_val = self.genExpr(st.expr)
+                    if ast::isScalarType(lty):
+                        self.program.emitStore(v_addr, v_val, lty.size)
+                    else:
+                        self.program.emitCopy(v_addr, v_val, lty.size)
+                else:
+                    val v_old = self.program.emitLoad(v_addr, lty.size)
+                    val v_rhs = self.genExpr(st.expr)
+                    val v_new = self.program.emitBinOp(IrLowerer::compoundIrOp(st.op, lty), v_old, v_rhs)
+                    self.program.emitStore(v_addr, v_new, lty.size)
+                return
+
+            if k == ast::StmtKind::EXPR:
+                self.genExpr(st.expr)
+                return
+
+            if k == ast::StmtKind::WHILE:
+                val lbl_cond = self.program.newLabel()
+                val lbl_end  = self.program.newLabel()
+                val lp = &self.loops[self.loop_depth]
+                self.loop_depth += 1
+                lp.continue_label = lbl_cond
+                lp.break_label    = lbl_end
+
+                self.program.emitLabel(lbl_cond)
+                self.program.emitBrZ(self.genExpr(st.expr), lbl_end)
+                self.genExpr(st.body)
+                self.program.emitJmp(lbl_cond)
+                self.program.emitLabel(lbl_end)
+
+                self.loop_depth -= 1
+                return
+
+            if k == ast::StmtKind::FOR:
+                val vs = st.var_sym
+                val ity = vs.ty
+                val v_start = self.genExpr(st.lhs)
+                val v_end = self.program.newVReg()
+                self.assignScalarVReg(v_end, self.genExpr(st.expr), ity)
+
+                var v_i = -1
+                var i_off = -1
+                if !vs.is_addr_taken:
+                    v_i = self.program.newVReg()
+                    vs.ir_vreg         = v_i
+                    vs.ir_local_offset = -1
+                    self.assignScalarVReg(v_i, v_start, ity)
+                else:
+                    i_off = self.program.allocateStack(ity.size)
+                    vs.ir_vreg         = -1
+                    vs.ir_local_offset = i_off
+                    self.program.emitStore(self.program.emitAddrLocal(i_off), v_start, ity.size)
+
+                val lbl_cond = self.program.newLabel()
+                val lbl_step = self.program.newLabel()
+                val lbl_end  = self.program.newLabel()
+                val lp = &self.loops[self.loop_depth]
+                self.loop_depth += 1
+                lp.continue_label = lbl_step
+                lp.break_label    = lbl_end
+
+                self.program.emitLabel(lbl_cond)
+                val v_cur = v_i >= 0 ? v_i : self.program.emitLoad(self.program.emitAddrLocal(i_off), ity.size)
+                val is_s = ast::isSignedType(ity)
+                val cc = st.is_inclusive ? (is_s ? ir::IrCondition::LE : ir::IrCondition::ULE) : (is_s ? ir::IrCondition::LT : ir::IrCondition::ULT)
+                self.program.emitBrZ(self.program.emitCmp(cc, v_cur, v_end), lbl_end)
+
+                self.genExpr(st.body)
+
+                self.program.emitLabel(lbl_step)
+                if v_i >= 0:
+                    self.assignScalarVReg(v_i, self.program.emitAddImm(v_i, 1), ity)
+                else:
+                    val v_a2 = self.program.emitAddrLocal(i_off)
+                    self.program.emitStore(v_a2, self.program.emitAddImm(self.program.emitLoad(v_a2, ity.size), 1), ity.size)
+                self.program.emitJmp(lbl_cond)
+                self.program.emitLabel(lbl_end)
+
+                self.loop_depth -= 1
+                return
+
+            if k == ast::StmtKind::BREAK:
+                self.program.emitJmp(self.loops[self.loop_depth - 1].break_label)
+                return
+
+            if k == ast::StmtKind::CONTINUE:
+                self.program.emitJmp(self.loops[self.loop_depth - 1].continue_label)
+                return
+
+            if k == ast::StmtKind::RETURN:
+                val rty = self.current_fn.ret_ty
+                if rty.kind == ast::TypeKind::RESULT && st.wrap_result:
+                    self.program.emitZero(self.sret_vreg, rty.size)
+                    if st.expr != null:
+                        val v_ok  = self.genExpr(st.expr)
+                        val v_dst = self.program.emitAddImm(self.sret_vreg, 8)
+                        if ast::isScalarType(rty.ok_ty):
+                            self.program.emitStore(v_dst, v_ok, rty.ok_ty.size)
+                        else:
+                            self.program.emitCopy(v_dst, v_ok, rty.ok_ty.size)
+                    self.program.emitRet(self.sret_vreg)
+                    return
+                if self.current_fn.has_sret && st.expr != null:
+                    self.program.emitCopy(self.sret_vreg, self.genExpr(st.expr), rty.size)
+                    self.program.emitRet(self.sret_vreg)
+                elif st.expr != null:
+                    self.program.emitRet(self.genExpr(st.expr))
+                else:
+                    self.program.emitRet(self.program.emitConst(0))
+                return
+
+            if k == ast::StmtKind::ESCAPE:
+                val v_err = self.genExpr(st.expr)
+                self.emitEscapeVal(v_err, self.current_fn.ret_ty)
+                return
+
+        func lowerFunction(var self, fd: *ast::FnDecl):
+            self.current_fn = fd
+            self.sret_vreg  = -1
+            self.loop_depth = 0
+
+            self.program.beginFunction(fd.ir_id)
+
+            var pidx = 0
+            if fd.has_sret:
+                self.sret_vreg = self.program.newVReg()
+                self.program.emitParam(self.sret_vreg, 0)
+                pidx = 1
+            val param_vregs = self.allocator.allocate((fd.param_count > 0 ? fd.param_count : 1) * 8) cast *i64
+            var pi = 0
+            var fp = fd.params
+            while fp != null:
+                val pv = self.program.newVReg()
+                self.program.emitParam(pv, pidx)
+                param_vregs[pi] = pv
+                pidx += 1
+                pi += 1
+                fp = fp.next
+
+            pi = 0
+            fp = fd.params
+            while fp != null:
+                val vs = fp.var_sym
+                val pv = param_vregs[pi]
+                if ast::isScalarType(fp.ty) && !vs.is_addr_taken:
+                    val tk = fp.ty.kind
+                    if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32:
+                        val cv = self.program.newVReg()
+                        self.program.emitTrunc(cv, pv, fp.ty.size)
+                        vs.ir_vreg = cv
+                    else:
+                        vs.ir_vreg = pv
+                    vs.ir_local_offset = -1
+                else:
+                    val off = self.program.allocateStack(fp.ty.size)
+                    vs.ir_vreg         = -1
+                    vs.ir_local_offset = off
+                    val v_a = self.program.emitAddrLocal(off)
+                    if ast::isScalarType(fp.ty):
+                        self.program.emitStore(v_a, pv, fp.ty.size)
+                    else:
+                        self.program.emitCopy(v_a, pv, fp.ty.size)
+                pi += 1
+                fp = fp.next
+
+            val v_res = self.genExpr(fd.body)
+            if !ast::exprAlwaysExits(fd.body):
+                if fd.has_sret && fd.body.rhs != null && v_res >= 0:
+                    self.program.emitCopy(self.sret_vreg, v_res, fd.ret_ty.size)
+                    self.program.emitRet(self.sret_vreg)
+                elif fd.ret_ty.kind == ast::TypeKind::VOID || fd.body.rhs == null || v_res < 0:
+                    self.program.emitRet(self.program.emitConst(0))
+                else:
+                    self.program.emitRet(v_res)
+
+            self.program.endFunction()

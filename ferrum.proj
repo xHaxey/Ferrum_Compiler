@@ -1,0 +1,178 @@
+// ferrum.proj — natywny manifest projektu i testów kompilatora Ferrum
+project "ferrum"
+
+paths:
+    src
+    std
+
+target ferrum:
+    entry: "src/Ferrum.fe"
+    out: "build/ferrum.exe"
+
+selfhost:
+    entry: "src/Ferrum.fe"
+    out: "build/ferrum.exe"
+
+tests:
+    test "01_expr_types":
+        src: "tests/01_expr_types.fe"
+        exit: 42
+
+    test "02_hello":
+        src: "tests/02_hello.fe"
+        exit: 0
+        stdout: "Hello from Ferrum Stage 2 (.fe)!"
+
+    test "03_structs_enums":
+        src: "tests/03_structs_enums.fe"
+        exit: 0
+        stdout: "list=60 pair=12 enum=11 sz=16"
+
+    test "04_file_transform":
+        src: "tests/04_file_transform.fe"
+        setup_file: "build/test_io_in.txt" => "ferrum self-hosted compiler!"
+        exit: 3
+        stdout: "words=3 conv=24"
+        expect_file: "build/test_io_out.txt" => "FERRUM SELF-HOSTED COMPILER!"
+
+    test "05_newline_unary":
+        src: "tests/05_newline_unary.fe"
+        exit: 42
+
+    test "06_struct_lit":
+        src: "tests/06_struct_lit.fe"
+        exit: 42
+
+    test "07_adt_match":
+        src: "tests/07_adt_match.fe"
+        exit: 42
+        stdout: "s1=115 s2=77 ev=-23"
+        ir_roundtrip: true
+
+    test "08_mod_demo":
+        src: "tests/mod_demo/main.fe"
+        exit: 42
+
+    test "08_regalloc_stress":
+        src: "tests/08_regalloc_stress.fe"
+        exit: 42
+
+    test "09_standalone_ir":
+        src: "tests/09_standalone_ir.fir"
+        exit: 42
+        stdout: "Hello from standalone .fir!"
+
+    test "10_stage4_features":
+        src: "tests/10_stage4_features.fe"
+        exit: 42
+        ir_roundtrip: true
+
+    test "11_std_test":
+        src: "tests/11_std_test.fe"
+        exit: 42
+        stdout_sha256_of: "build/ferrum.exe"
+
+    test "12_oop_interfaces":
+        src: "tests/12_oop_interfaces.fe"
+        exit: 42
+        ir_roundtrip: true
+
+    test "13_allocators":
+        src: "tests/13_allocators.fe"
+        exit: 42
+        ir_roundtrip: true
+
+    test "14_error_handling":
+        src: "tests/14_error_handling.fe"
+        exit: 42
+        ir_roundtrip: true
+
+    test "err_immutable":
+        src: "tests/err_immutable.fe"
+        expect_error: "immutable"
+
+    test "err_type_mismatch":
+        src: "tests/err_type_mismatch.fe"
+        expect_error: "bool"
+
+    test "err_bad_arg":
+        src: "tests/err_bad_arg.fe"
+        expect_error: "argument type mismatch"
+
+    test "err_match_non_exhaustive":
+        src: "tests/err_match_non_exhaustive.fe"
+        expect_error: "non-exhaustive match"
+
+    test "err_match_guard_not_exhaustive":
+        src: "tests/err_match_guard_not_exhaustive.fe"
+        expect_error: "non-exhaustive match"
+
+    test "err_struct_missing_field":
+        src: "tests/err_struct_missing_field.fe"
+        expect_error: "missing field"
+
+    test "err_private_call":
+        src: "tests/mod_demo/err_private_call.fe"
+        expect_error: "private to module"
+
+    test "err_private_use":
+        src: "tests/mod_demo/err_private_use.fe"
+        expect_error: "private symbol"
+
+    test "err_unknown_mod":
+        src: "tests/mod_demo/err_unknown_mod.fe"
+        expect_error: "unknown module"
+
+    test "err_bad_indent":
+        src: "tests/err_bad_indent.fe"
+        expect_error: "inconsistent indentation"
+
+    test "err_call_non_fn":
+        src: "tests/err_call_non_fn.fe"
+        expect_error: "non-function type"
+
+    test "err_obj_private_field":
+        src: "tests/err_obj_private_field.fe"
+        expect_error: "private to object"
+
+    test "err_obj_const_self":
+        src: "tests/err_obj_const_self.fe"
+        expect_error: "immutable 'self'"
+
+    test "err_obj_override_missing":
+        src: "tests/err_obj_override_missing.fe"
+        expect_error: "override"
+
+    test "err_iface_missing_method":
+        src: "tests/err_iface_missing_method.fe"
+        expect_error: "does not implement"
+
+    test "err_escape_in_infallible":
+        src: "tests/err_escape_in_infallible.fe"
+        expect_error: "returning an error type"
+
+    test "err_unhandled_result":
+        src: "tests/err_unhandled_result.fe"
+        expect_error: "unhandled error result"
+
+    test "err_missing_return":
+        src: "tests/err_missing_return.fe"
+        expect_error: "not all control paths return"
+
+    test "err_fallible_missing_exit":
+        src: "tests/err_fallible_missing_exit.fe"
+        expect_error: "not all control paths return or escape"
+
+    test "err_try_escape_type_mismatch":
+        src: "tests/err_try_escape_type_mismatch.fe"
+        expect_error: "error type does not match"
+
+    test "err_match_result_non_exhaustive":
+        src: "tests/err_match_result_non_exhaustive.fe"
+        expect_error: "non-exhaustive match"
+
+    test "err_multi_diagnostics":
+        src: "tests/err_multi_diagnostics.fe"
+        expect_error: "if condition must have type bool"
+        expect_error: "cannot assign to immutable variable"
+        expect_error: "returning an error type"

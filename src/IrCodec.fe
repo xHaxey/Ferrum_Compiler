@@ -1,0 +1,771 @@
+module compiler::irCodec
+
+import std::alloc
+import std::str
+import std::fs
+import compiler::diagnostics as diag
+import compiler::ir
+
+pub object IrWriter:
+    public:
+        func create(allocator: alloc::IAllocator) -> IrWriter:
+            return IrWriter { allocator: allocator }
+
+        func dumpToFile(var self, program: *ir::IrProgram, path: *u8) -> void ! diag::CompilerError:
+            var buffer = alloc::ByteBuffer::create(self.allocator, 8388608)
+            buffer.writeCString("; Ferrum 3-Address IR (.fir)\n")
+
+            for index in 0..program.extern_count:
+                val ext = &program.externs[index]
+                buffer.writeCString("extern @e"); buffer.writeI64Decimal(ext.id); buffer.writeByte(' ')
+                IrWriter::writeEscapedBytes(&buffer, ext.dll_name, str::length(ext.dll_name)); buffer.writeByte(' ')
+                IrWriter::writeEscapedBytes(&buffer, ext.symbol_name, str::length(ext.symbol_name)); buffer.writeByte('\n')
+            if program.extern_count > 0:
+                buffer.writeByte('\n')
+
+            for index in 0..program.rdata_count:
+                val rd = &program.rdatas[index]
+                buffer.writeCString("rdata @r"); buffer.writeI64Decimal(rd.id); buffer.writeByte(' ')
+                IrWriter::writeEscapedBytes(&buffer, rd.data_ptr, rd.byte_length); buffer.writeByte('\n')
+            if program.rdata_count > 0:
+                buffer.writeByte('\n')
+
+            for index in 0..program.global_count:
+                val glb = &program.globals[index]
+                buffer.writeCString("global @g"); buffer.writeI64Decimal(glb.id); buffer.writeByte(' ')
+                IrWriter::writeEscapedBytes(&buffer, glb.name, str::length(glb.name))
+                buffer.writeCString(" size="); buffer.writeI64Decimal(glb.size)
+                buffer.writeCString(" align="); buffer.writeI64Decimal(glb.align)
+                if glb.has_init:
+                    buffer.writeCString(" init="); buffer.writeI64Decimal(glb.init_value)
+                buffer.writeByte('\n')
+            if program.global_count > 0:
+                buffer.writeByte('\n')
+
+            for index in 0..program.vtable_count:
+                val vt = &program.vtables[index]
+                buffer.writeCString("vtable @vt"); buffer.writeI64Decimal(vt.id); buffer.writeCString(" [")
+                for method_idx in 0..vt.fn_count:
+                    if method_idx > 0:
+                        buffer.writeCString(", ")
+                    buffer.writeCString("@f"); buffer.writeI64Decimal(program.vtable_fns[vt.fn_start + method_idx])
+                buffer.writeCString("]\n")
+            if program.vtable_count > 0:
+                buffer.writeByte('\n')
+
+            if program.entry_fn_id >= 0:
+                buffer.writeCString("entry @f"); buffer.writeI64Decimal(program.entry_fn_id); buffer.writeCString("\n\n")
+
+            for index in 0..program.function_count:
+                val func_entry = &program.functions[index]
+                buffer.writeCString("fn @f"); buffer.writeI64Decimal(func_entry.id); buffer.writeByte(' ')
+                IrWriter::writeEscapedBytes(&buffer, func_entry.name, str::length(func_entry.name))
+                buffer.writeCString(" (params="); buffer.writeI64Decimal(func_entry.param_count)
+                buffer.writeCString(", stack="); buffer.writeI64Decimal(func_entry.stack_bytes); buffer.writeCString(") {\n")
+                for inst_idx in 0..func_entry.inst_count:
+                    IrWriter::writeInstruction(&buffer, program, &program.instructions[func_entry.inst_start + inst_idx])
+                buffer.writeCString("}\n\n")
+
+            fs::writeFile(path, buffer.data(), buffer.length())? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IO, "ferrum: failed to write IR dump file")
+            return
+
+    private:
+        allocator: alloc::IAllocator
+
+        func conditionName(condition_raw: i64) -> *u8:
+            if condition_raw == (ir::IrCondition::EQ  cast i64):
+                return "eq"
+            if condition_raw == (ir::IrCondition::NE  cast i64):
+                return "ne"
+            if condition_raw == (ir::IrCondition::LT  cast i64):
+                return "lt"
+            if condition_raw == (ir::IrCondition::LE  cast i64):
+                return "le"
+            if condition_raw == (ir::IrCondition::GT  cast i64):
+                return "gt"
+            if condition_raw == (ir::IrCondition::GE  cast i64):
+                return "ge"
+            if condition_raw == (ir::IrCondition::ULT cast i64):
+                return "ult"
+            if condition_raw == (ir::IrCondition::ULE cast i64):
+                return "ule"
+            if condition_raw == (ir::IrCondition::UGT cast i64):
+                return "ugt"
+            return "uge"
+
+        func writeEscapedBytes(buffer: *alloc::ByteBuffer, data_ptr: *u8, byte_length: i64):
+            buffer.writeByte('"')
+            for index in 0..byte_length:
+                val ch = data_ptr[index]
+                if ch == '"':
+                    buffer.writeCString("\\\"")
+                elif ch == '\\':
+                    buffer.writeCString("\\\\")
+                elif ch == '\n':
+                    buffer.writeCString("\\n")
+                elif ch == '\r':
+                    buffer.writeCString("\\r")
+                elif ch == '\t':
+                    buffer.writeCString("\\t")
+                elif ch == 0:
+                    buffer.writeCString("\\0")
+                elif ch >= 32 && ch <= 126:
+                    buffer.writeByte(ch)
+                else:
+                    buffer.writeCString("\\x")
+                    buffer.writeHexByte(ch)
+            buffer.writeByte('"')
+
+        func writeVReg(buffer: *alloc::ByteBuffer, vreg: i64):
+            buffer.writeByte('v')
+            buffer.writeI64Decimal(vreg)
+
+        func writeInstruction(buffer: *alloc::ByteBuffer, program: *ir::IrProgram, inst: *ir::IrInst):
+            val op = inst.op
+            if op == ir::IrOp::NOP:
+                return
+            if op == ir::IrOp::LABEL:
+                buffer.writeByte('L')
+                buffer.writeI64Decimal(inst.aux)
+                buffer.writeCString(":\n")
+                return
+
+            buffer.writeCString("  ")
+            if inst.dst >= 0:
+                IrWriter::writeVReg(buffer, inst.dst)
+                buffer.writeCString(" = ")
+
+            match op:
+                ir::IrOp::CONST =>
+                    buffer.writeCString("const "); buffer.writeI64Decimal(inst.imm)
+                ir::IrOp::MOV =>
+                    buffer.writeCString("mov "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::PARAM =>
+                    buffer.writeCString("param "); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::ADDR_LOCAL =>
+                    buffer.writeCString("addr_local "); buffer.writeI64Decimal(inst.imm)
+                ir::IrOp::ADDR_GLOBAL =>
+                    buffer.writeCString("addr_global @g"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::ADDR_RDATA =>
+                    buffer.writeCString("addr_rdata @r"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::ADDR_FN =>
+                    buffer.writeCString("addr_fn @f"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::ADDR_VTABLE =>
+                    buffer.writeCString("addr_vtable @vt"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::LOAD =>
+                    buffer.writeCString("load"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::STORE =>
+                    buffer.writeCString("store"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::COPY_BYTES =>
+                    buffer.writeCString("copy "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", ")
+                    IrWriter::writeVReg(buffer, inst.src2); buffer.writeCString(", "); buffer.writeI64Decimal(inst.imm)
+                ir::IrOp::ZERO_BYTES =>
+                    buffer.writeCString("zero "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); buffer.writeI64Decimal(inst.imm)
+                ir::IrOp::ADD_IMM =>
+                    buffer.writeCString("add_imm "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); buffer.writeI64Decimal(inst.imm)
+                ir::IrOp::NEG =>
+                    buffer.writeCString("neg "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::NOT =>
+                    buffer.writeCString("not "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::LNOT =>
+                    buffer.writeCString("lnot "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::TO_BOOL =>
+                    buffer.writeCString("tobool "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::TRUNC =>
+                    buffer.writeCString("trunc"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::CMP =>
+                    buffer.writeCString("cmp_"); buffer.writeCString(IrWriter::conditionName(inst.aux)); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::JMP =>
+                    buffer.writeCString("jmp L"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::BRZ =>
+                    buffer.writeCString("brz "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", L"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::BRNZ =>
+                    buffer.writeCString("brnz "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", L"); buffer.writeI64Decimal(inst.aux)
+                ir::IrOp::CALL_FN =>
+                    buffer.writeCString("call @f"); buffer.writeI64Decimal(inst.aux); buffer.writeByte('(')
+                    for arg_idx in 0..inst.arg_count:
+                        if arg_idx > 0:
+                            buffer.writeCString(", ")
+                        IrWriter::writeVReg(buffer, program.call_args[inst.arg_start + arg_idx])
+                    buffer.writeByte(')')
+                ir::IrOp::CALL_EXT =>
+                    buffer.writeCString("call_ext @e"); buffer.writeI64Decimal(inst.aux); buffer.writeByte('(')
+                    for arg_idx in 0..inst.arg_count:
+                        if arg_idx > 0:
+                            buffer.writeCString(", ")
+                        IrWriter::writeVReg(buffer, program.call_args[inst.arg_start + arg_idx])
+                    buffer.writeByte(')')
+                ir::IrOp::CALL_IND =>
+                    buffer.writeCString("call_ind "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeByte('(')
+                    for arg_idx in 0..inst.arg_count:
+                        if arg_idx > 0:
+                            buffer.writeCString(", ")
+                        IrWriter::writeVReg(buffer, program.call_args[inst.arg_start + arg_idx])
+                    buffer.writeByte(')')
+                ir::IrOp::RET =>
+                    buffer.writeCString("ret "); IrWriter::writeVReg(buffer, inst.src1)
+                _ =>
+                    val mnemonic = match op:
+                        ir::IrOp::ADD  => "add "
+                        ir::IrOp::SUB  => "sub "
+                        ir::IrOp::MUL  => "mul "
+                        ir::IrOp::IDIV => "idiv "
+                        ir::IrOp::IMOD => "imod "
+                        ir::IrOp::UDIV => "udiv "
+                        ir::IrOp::UMOD => "umod "
+                        ir::IrOp::AND  => "and "
+                        ir::IrOp::OR   => "or "
+                        ir::IrOp::XOR  => "xor "
+                        ir::IrOp::SHL  => "shl "
+                        ir::IrOp::SHR  => "shr "
+                        _              => "sar "
+                    buffer.writeCString(mnemonic)
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+
+            buffer.writeByte('\n')
+
+pub object IrReader:
+    public:
+        func create(allocator: alloc::IAllocator, diagnostics: *diag::DiagnosticBag) -> IrReader:
+            return IrReader {
+                allocator: allocator,
+                diagnostics: diagnostics,
+                source_bytes: null,
+                source_length: 0,
+                position: 0,
+                line: 1,
+                file_path: null,
+                program: null
+            }
+
+        func parseFromFile(var self, path: *u8, program: *ir::IrProgram) -> void ! diag::CompilerError:
+            val content = fs::readFileWith(self.allocator, path)? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IO, "ferrum: cannot read .fir input file")
+            self.source_bytes  = content.data
+            self.source_length = content.length
+            self.position      = 0
+            self.line          = 1
+            self.file_path     = path
+            self.program       = program
+
+            while true:
+                self.skipWhitespace()
+                if self.position >= self.source_length:
+                    break
+
+                val keyword = self.readIdentifier()? escape
+                if str::equals(keyword, "extern"):
+                    val id = self.readAtId('e')? escape
+                    if id < 0 || id >= ir::IR_MAX_EXTERNS:
+                        escape self.makeError("invalid extern id")
+                    val dll_name    = self.readString(null)? escape
+                    val symbol_name = self.readString(null)? escape
+                    val entry = &self.program.externs[id]
+                    entry.id          = id
+                    entry.dll_name    = dll_name
+                    entry.symbol_name = symbol_name
+                    entry.pe_import   = null
+                    if id + 1 > self.program.extern_count:
+                        self.program.extern_count = id + 1
+                elif str::equals(keyword, "rdata"):
+                    val id = self.readAtId('r')? escape
+                    if id < 0 || id >= ir::IR_MAX_RDATA:
+                        escape self.makeError("invalid rdata id")
+                    var rdata_len: i64 = 0
+                    val rdata_ptr = self.readString(&rdata_len)? escape
+                    val entry = &self.program.rdatas[id]
+                    entry.id           = id
+                    entry.data_ptr     = rdata_ptr
+                    entry.byte_length  = rdata_len
+                    entry.rdata_offset = 0
+                    if id + 1 > self.program.rdata_count:
+                        self.program.rdata_count = id + 1
+                elif str::equals(keyword, "global"):
+                    val id = self.readAtId('g')? escape
+                    if id < 0 || id >= ir::IR_MAX_GLOBALS:
+                        escape self.makeError("invalid global id")
+                    val global_name = self.readString(null)? escape
+                    var size: i64 = 8
+                    var align: i64 = 8
+                    var has_init = false
+                    var init_value: i64 = 0
+                    while true:
+                        self.skipHorizontalWhitespace()
+                        val ch = self.peekByte()
+                        if ch == 0 || ch == '\n' || ch == ';':
+                            break
+                        val attr_key = self.readIdentifier()? escape
+                        self.expectChar('=')? escape
+                        val attr_val = self.readI64()? escape
+                        if str::equals(attr_key, "size"):
+                            size = attr_val
+                        elif str::equals(attr_key, "align"):
+                            align = attr_val
+                        elif str::equals(attr_key, "init"):
+                            has_init   = true
+                            init_value = attr_val
+                        else:
+                            escape self.makeError("unknown global attribute in .fir file")
+                    val entry = &self.program.globals[id]
+                    entry.id          = id
+                    entry.name        = global_name
+                    entry.size        = size
+                    entry.align       = align < 1 ? 1 : align
+                    entry.has_init    = has_init
+                    entry.init_value  = init_value
+                    entry.data_offset = 0
+                    if id + 1 > self.program.global_count:
+                        self.program.global_count = id + 1
+                elif str::equals(keyword, "vtable"):
+                    val id = self.readVTableId()? escape
+                    if id < 0 || id >= ir::IR_MAX_VTABLES:
+                        escape self.makeError("invalid vtable id")
+                    self.expectChar('[')? escape
+                    val start = self.program.vtable_fn_count
+                    var count = 0
+                    self.skipWhitespace()
+                    if self.peekByte() != ']':
+                        while true:
+                            if self.program.vtable_fn_count >= ir::IR_MAX_VT_FNS:
+                                escape self.makeError("vtable fn pool exceeded")
+                            self.program.vtable_fns[self.program.vtable_fn_count] = self.readAtId('f')? escape
+                            self.program.vtable_fn_count += 1
+                            count += 1
+                            self.skipWhitespace()
+                            if self.peekByte() == ',':
+                                self.position += 1
+                            else:
+                                break
+                    self.expectChar(']')? escape
+                    val entry = &self.program.vtables[id]
+                    entry.id           = id
+                    entry.fn_start     = start
+                    entry.fn_count     = count
+                    entry.rdata_offset = 0
+                    if id + 1 > self.program.vtable_count:
+                        self.program.vtable_count = id + 1
+                elif str::equals(keyword, "entry"):
+                    self.program.entry_fn_id = self.readAtId('f')? escape
+                elif str::equals(keyword, "fn"):
+                    val id = self.readAtId('f')? escape
+                    if id < 0 || id >= ir::IR_MAX_FUNCS:
+                        escape self.makeError("invalid fn id")
+                    val fn_name = self.readString(null)? escape
+                    self.expectChar('(')? escape
+                    var param_count: i64 = 0
+                    var stack_bytes: i64 = 0
+                    self.skipWhitespace()
+                    if self.peekByte() != ')':
+                        while true:
+                            val attr_key = self.readIdentifier()? escape
+                            self.expectChar('=')? escape
+                            val attr_val = self.readI64()? escape
+                            if str::equals(attr_key, "params"):
+                                param_count = attr_val
+                            elif str::equals(attr_key, "stack"):
+                                stack_bytes = attr_val
+                            else:
+                                escape self.makeError("unknown fn attribute in .fir file")
+                            self.skipWhitespace()
+                            if self.peekByte() == ',':
+                                self.position += 1
+                            else:
+                                break
+                    self.expectChar(')')? escape
+                    self.expectChar('{')? escape
+
+                    val func_entry = &self.program.functions[id]
+                    func_entry.id          = id
+                    func_entry.name        = fn_name
+                    func_entry.param_count = param_count
+                    func_entry.stack_bytes = stack_bytes
+                    func_entry.vreg_count  = 0
+                    func_entry.label_count = 0
+                    func_entry.text_offset = 0
+                    if id + 1 > self.program.function_count:
+                        self.program.function_count = id + 1
+
+                    self.program.beginFunction(id)
+                    while true:
+                        self.skipWhitespace()
+                        if self.peekByte() == '}':
+                            self.position += 1
+                            break
+                        if self.position >= self.source_length:
+                            escape self.makeError("unexpected EOF inside .fir function body")
+                        self.parseInstruction()? escape
+                    self.program.endFunction()
+                else:
+                    escape self.makeError("unexpected top-level directive in .fir file")
+
+            self.program.exit_extern_id = self.program.addExtern("kernel32.dll", "ExitProcess")
+            if self.program.entry_fn_id < 0 || self.program.entry_fn_id >= self.program.function_count:
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IR_CODEC, "ferrum: .fir file is missing valid 'entry @fN'")
+            return
+
+    private:
+        allocator: alloc::IAllocator
+        diagnostics: *diag::DiagnosticBag
+        source_bytes: *u8
+        source_length: i64
+        position: i64
+        line: i64
+        file_path: *u8
+        program: *ir::IrProgram
+
+        func makeError(var self, message: *u8) -> diag::CompilerError:
+            self.diagnostics.reportError(diag::ErrorPhase::IR_CODEC, self.file_path, self.line, message)
+            return diag::CompilerError::create(diag::ErrorPhase::IR_CODEC, self.file_path, self.line, message)
+
+        func peekByte(self) -> u8 = self.position >= self.source_length ? 0 : self.source_bytes[self.position]
+
+        func skipWhitespace(var self):
+            while self.position < self.source_length:
+                val ch = self.source_bytes[self.position]
+                if ch == ' ' || ch == '\t' || ch == '\r':
+                    self.position += 1
+                elif ch == '\n':
+                    self.line += 1
+                    self.position += 1
+                elif ch == ';':
+                    while self.position < self.source_length && self.source_bytes[self.position] != '\n':
+                        self.position += 1
+                else:
+                    break
+
+        func skipHorizontalWhitespace(var self):
+            while self.position < self.source_length:
+                val ch = self.source_bytes[self.position]
+                if ch == ' ' || ch == '\t' || ch == '\r':
+                    self.position += 1
+                else:
+                    break
+
+        func expectChar(var self, expected: u8) -> void ! diag::CompilerError:
+            self.skipWhitespace()
+            if self.peekByte() != expected:
+                escape self.makeError("unexpected character in .fir file")
+            self.position += 1
+            return
+
+        func isIdentifierChar(ch: u8) -> bool =
+            (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
+
+        func readIdentifier(var self) -> *u8 ! diag::CompilerError:
+            self.skipWhitespace()
+            val start = self.position
+            while self.position < self.source_length && IrReader::isIdentifierChar(self.source_bytes[self.position]):
+                self.position += 1
+            val length = self.position - start
+            if length <= 0:
+                escape self.makeError("expected identifier in .fir file")
+            return str::duplicateSliceWith(self.allocator, &self.source_bytes[start], length)
+
+        func readI64(var self) -> i64 ! diag::CompilerError:
+            self.skipWhitespace()
+            var is_negative = false
+            if self.peekByte() == '-':
+                is_negative = true
+                self.position += 1
+            val first_digit = self.peekByte()
+            if first_digit < '0' || first_digit > '9':
+                escape self.makeError("expected integer in .fir file")
+            var accum: u64 = 0
+            while self.position < self.source_length:
+                val ch = self.source_bytes[self.position]
+                if ch < '0' || ch > '9':
+                    break
+                accum = accum * 10 + ((ch - '0') cast u64)
+                self.position += 1
+            return is_negative ? (((0 cast u64) - accum) cast i64) : (accum cast i64)
+
+        func hexDigitValue(var self, ch: u8) -> i64 ! diag::CompilerError:
+            if ch >= '0' && ch <= '9':
+                return (ch - '0') cast i64
+            if ch >= 'a' && ch <= 'f':
+                return 10 + ((ch - 'a') cast i64)
+            if ch >= 'A' && ch <= 'F':
+                return 10 + ((ch - 'A') cast i64)
+            escape self.makeError("invalid hex escape in .fir string")
+
+        func readString(var self, out_length: *i64) -> *u8 ! diag::CompilerError:
+            self.skipWhitespace()
+            if self.peekByte() != '"':
+                escape self.makeError("expected string literal in .fir file")
+            self.position += 1
+            var buffer = alloc::ByteBuffer::create(self.allocator, 256)
+            while self.position < self.source_length:
+                val ch = self.source_bytes[self.position]
+                self.position += 1
+                if ch == '"':
+                    if out_length != null:
+                        *out_length = buffer.length()
+                    return buffer.asCString()
+                if ch == '\\':
+                    if self.position >= self.source_length:
+                        escape self.makeError("unterminated escape in .fir string")
+                    val esc = self.source_bytes[self.position]
+                    self.position += 1
+                    if esc == 'n':
+                        buffer.writeByte(10)
+                    elif esc == 'r':
+                        buffer.writeByte(13)
+                    elif esc == 't':
+                        buffer.writeByte(9)
+                    elif esc == '0':
+                        buffer.writeByte(0)
+                    elif esc == '"':
+                        buffer.writeByte('"')
+                    elif esc == '\\':
+                        buffer.writeByte('\\')
+                    elif esc == 'x':
+                        if self.position + 1 >= self.source_length:
+                            escape self.makeError("short \\x escape in .fir string")
+                        val hi = self.hexDigitValue(self.source_bytes[self.position])? escape
+                        val lo = self.hexDigitValue(self.source_bytes[self.position + 1])? escape
+                        self.position += 2
+                        buffer.writeByte(((hi << 4) | lo) cast u8)
+                    else:
+                        escape self.makeError("unknown escape in .fir string")
+                else:
+                    buffer.writeByte(ch)
+            escape self.makeError("unterminated string literal in .fir file")
+
+        func readAtId(var self, tag: u8) -> i64 ! diag::CompilerError:
+            self.expectChar('@')? escape
+            if self.peekByte() != tag:
+                escape self.makeError("unexpected @tag in .fir file")
+            self.position += 1
+            return self.readI64()? escape
+
+        func readVTableId(var self) -> i64 ! diag::CompilerError:
+            self.expectChar('@')? escape
+            if self.peekByte() != 'v':
+                escape self.makeError("expected @vtN in .fir file")
+            self.position += 1
+            if self.peekByte() != 't':
+                escape self.makeError("expected @vtN in .fir file")
+            self.position += 1
+            return self.readI64()? escape
+
+        func readVReg(var self) -> i64 ! diag::CompilerError:
+            self.skipWhitespace()
+            if self.peekByte() != 'v':
+                escape self.makeError("expected virtual register vN in .fir file")
+            self.position += 1
+            val vreg = self.readI64()? escape
+            if vreg < 0:
+                escape self.makeError("negative vreg id")
+            if self.program.current_function != null && vreg + 1 > self.program.current_function.vreg_count:
+                self.program.current_function.vreg_count = vreg + 1
+            return vreg
+
+        func readLabel(var self) -> i64 ! diag::CompilerError:
+            self.skipWhitespace()
+            if self.peekByte() != 'L':
+                escape self.makeError("expected label LN in .fir file")
+            self.position += 1
+            val label_id = self.readI64()? escape
+            if label_id < 0:
+                escape self.makeError("negative label id")
+            if self.program.current_function != null && label_id + 1 > self.program.current_function.label_count:
+                self.program.current_function.label_count = label_id + 1
+            return label_id
+
+        func parseCallArgs(var self, is_extern: bool, dst: i64) -> void ! diag::CompilerError:
+            val target_id = self.readAtId(is_extern ? 'e' : 'f')? escape
+            self.expectChar('(')? escape
+            val args = self.allocator.allocate(64 * 8) cast *i64
+            var arg_count = 0
+            self.skipWhitespace()
+            if self.peekByte() != ')':
+                while true:
+                    args[arg_count] = self.readVReg()? escape
+                    arg_count += 1
+                    self.skipWhitespace()
+                    if self.peekByte() == ',':
+                        self.position += 1
+                    else:
+                        break
+            self.expectChar(')')? escape
+            self.program.emitCall(is_extern, target_id, dst, args, arg_count)
+            return
+
+        func parseCallInd(var self, dst: i64) -> void ! diag::CompilerError:
+            val fn_vreg = self.readVReg()? escape
+            self.expectChar('(')? escape
+            val args = self.allocator.allocate(64 * 8) cast *i64
+            var arg_count = 0
+            self.skipWhitespace()
+            if self.peekByte() != ')':
+                while true:
+                    args[arg_count] = self.readVReg()? escape
+                    arg_count += 1
+                    self.skipWhitespace()
+                    if self.peekByte() == ',':
+                        self.position += 1
+                    else:
+                        break
+            self.expectChar(')')? escape
+            self.program.emitCallInd(fn_vreg, dst, args, arg_count)
+            return
+
+        func parseInstruction(var self) -> void ! diag::CompilerError:
+            self.skipWhitespace()
+            if self.peekByte() == 'L':
+                val label_id = self.readLabel()? escape
+                self.expectChar(':')? escape
+                self.program.emitLabel(label_id)
+                return
+
+            val first = self.readIdentifier()? escape
+            self.skipHorizontalWhitespace()
+
+            if first[0] == 'v' && self.peekByte() == '=':
+                var cursor = 1
+                if first[1] < '0' || first[1] > '9':
+                    escape self.makeError("invalid vreg name")
+                var dst = 0
+                while first[cursor] >= '0' && first[cursor] <= '9':
+                    dst = dst * 10 + ((first[cursor] - '0') cast i64)
+                    cursor += 1
+                if first[cursor] != 0:
+                    escape self.makeError("invalid vreg suffix")
+                if dst + 1 > self.program.current_function.vreg_count:
+                    self.program.current_function.vreg_count = dst + 1
+                self.position += 1
+
+                val op_name = self.readIdentifier()? escape
+                if str::equals(op_name, "const"):
+                    self.program.emitRaw(ir::IrOp::CONST, dst, -1, -1, self.readI64()? escape, 0); return
+                if str::equals(op_name, "mov"):
+                    self.program.emitRaw(ir::IrOp::MOV, dst, self.readVReg()? escape, -1, 0, 0); return
+                if str::equals(op_name, "param"):
+                    self.program.emitRaw(ir::IrOp::PARAM, dst, -1, -1, 0, self.readI64()? escape); return
+                if str::equals(op_name, "addr_local"):
+                    self.program.emitRaw(ir::IrOp::ADDR_LOCAL, dst, -1, -1, self.readI64()? escape, 0); return
+                if str::equals(op_name, "addr_global"):
+                    self.program.emitRaw(ir::IrOp::ADDR_GLOBAL, dst, -1, -1, 0, self.readAtId('g')? escape); return
+                if str::equals(op_name, "addr_rdata"):
+                    self.program.emitRaw(ir::IrOp::ADDR_RDATA, dst, -1, -1, 0, self.readAtId('r')? escape); return
+                if str::equals(op_name, "addr_fn"):
+                    self.program.emitRaw(ir::IrOp::ADDR_FN, dst, -1, -1, 0, self.readAtId('f')? escape); return
+                if str::equals(op_name, "addr_vtable"):
+                    self.program.emitRaw(ir::IrOp::ADDR_VTABLE, dst, -1, -1, 0, self.readVTableId()? escape); return
+                if str::equals(op_name, "load1") || str::equals(op_name, "load2") || str::equals(op_name, "load4") || str::equals(op_name, "load8"):
+                    self.program.emitRaw(ir::IrOp::LOAD, dst, self.readVReg()? escape, -1, 0, (op_name[4] - '0') cast i64); return
+                if str::equals(op_name, "trunc1") || str::equals(op_name, "trunc2") || str::equals(op_name, "trunc4"):
+                    self.program.emitRaw(ir::IrOp::TRUNC, dst, self.readVReg()? escape, -1, 0, (op_name[5] - '0') cast i64); return
+                if str::equals(op_name, "add_imm"):
+                    val src1 = self.readVReg()? escape
+                    self.expectChar(',')? escape
+                    self.program.emitRaw(ir::IrOp::ADD_IMM, dst, src1, -1, self.readI64()? escape, 0); return
+                if str::equals(op_name, "neg") || str::equals(op_name, "not") || str::equals(op_name, "lnot") || str::equals(op_name, "tobool"):
+                    val src1 = self.readVReg()? escape
+                    var op = ir::IrOp::NEG
+                    if str::equals(op_name, "not"):
+                        op = ir::IrOp::NOT
+                    if str::equals(op_name, "lnot"):
+                        op = ir::IrOp::LNOT
+                    if str::equals(op_name, "tobool"):
+                        op = ir::IrOp::TO_BOOL
+                    self.program.emitRaw(op, dst, src1, -1, 0, 0); return
+                if str::equals(op_name, "call"):
+                    self.parseCallArgs(false, dst)? escape; return
+                if str::equals(op_name, "call_ext"):
+                    self.parseCallArgs(true, dst)? escape; return
+                if str::equals(op_name, "call_ind"):
+                    self.parseCallInd(dst)? escape; return
+
+                if op_name[0] == 'c' && op_name[1] == 'm' && op_name[2] == 'p' && op_name[3] == '_':
+                    val src1 = self.readVReg()? escape
+                    self.expectChar(',')? escape
+                    val src2 = self.readVReg()? escape
+                    val suffix = &op_name[4]
+                    var condition = ir::IrCondition::EQ
+                    if str::equals(suffix, "eq"):
+                        condition = ir::IrCondition::EQ
+                    elif str::equals(suffix, "ne"):
+                        condition = ir::IrCondition::NE
+                    elif str::equals(suffix, "lt"):
+                        condition = ir::IrCondition::LT
+                    elif str::equals(suffix, "le"):
+                        condition = ir::IrCondition::LE
+                    elif str::equals(suffix, "gt"):
+                        condition = ir::IrCondition::GT
+                    elif str::equals(suffix, "ge"):
+                        condition = ir::IrCondition::GE
+                    elif str::equals(suffix, "ult"):
+                        condition = ir::IrCondition::ULT
+                    elif str::equals(suffix, "ule"):
+                        condition = ir::IrCondition::ULE
+                    elif str::equals(suffix, "ugt"):
+                        condition = ir::IrCondition::UGT
+                    elif str::equals(suffix, "uge"):
+                        condition = ir::IrCondition::UGE
+                    else:
+                        escape self.makeError("unknown cmp condition in .fir file")
+                    self.program.emitRaw(ir::IrOp::CMP, dst, src1, src2, 0, condition cast i64); return
+
+                val src1 = self.readVReg()? escape
+                self.expectChar(',')? escape
+                val src2 = self.readVReg()? escape
+                if str::equals(op_name, "add"):
+                    self.program.emitRaw(ir::IrOp::ADD,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "sub"):
+                    self.program.emitRaw(ir::IrOp::SUB,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "mul"):
+                    self.program.emitRaw(ir::IrOp::MUL,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "idiv"):
+                    self.program.emitRaw(ir::IrOp::IDIV, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "imod"):
+                    self.program.emitRaw(ir::IrOp::IMOD, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "udiv"):
+                    self.program.emitRaw(ir::IrOp::UDIV, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "umod"):
+                    self.program.emitRaw(ir::IrOp::UMOD, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "and"):
+                    self.program.emitRaw(ir::IrOp::AND,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "or"):
+                    self.program.emitRaw(ir::IrOp::OR,   dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "xor"):
+                    self.program.emitRaw(ir::IrOp::XOR,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "shl"):
+                    self.program.emitRaw(ir::IrOp::SHL,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "shr"):
+                    self.program.emitRaw(ir::IrOp::SHR,  dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "sar"):
+                    self.program.emitRaw(ir::IrOp::SAR,  dst, src1, src2, 0, 0); return
+                escape self.makeError("unknown IR opcode in .fir file")
+
+            if str::equals(first, "store1") || str::equals(first, "store2") || str::equals(first, "store4") || str::equals(first, "store8"):
+                val width = (first[5] - '0') cast i64
+                val ptr_vreg = self.readVReg()? escape
+                self.expectChar(',')? escape
+                val val_vreg = self.readVReg()? escape
+                self.program.emitStore(ptr_vreg, val_vreg, width); return
+            if str::equals(first, "copy"):
+                val dst_ptr = self.readVReg()? escape; self.expectChar(',')? escape
+                val src_ptr = self.readVReg()? escape; self.expectChar(',')? escape
+                self.program.emitCopy(dst_ptr, src_ptr, self.readI64()? escape); return
+            if str::equals(first, "zero"):
+                val dst_ptr = self.readVReg()? escape; self.expectChar(',')? escape
+                self.program.emitZero(dst_ptr, self.readI64()? escape); return
+            if str::equals(first, "jmp"):
+                self.program.emitJmp(self.readLabel()? escape); return
+            if str::equals(first, "brz"):
+                val cond_vreg = self.readVReg()? escape; self.expectChar(',')? escape
+                self.program.emitBrZ(cond_vreg, self.readLabel()? escape); return
+            if str::equals(first, "brnz"):
+                val cond_vreg = self.readVReg()? escape; self.expectChar(',')? escape
+                self.program.emitBrNZ(cond_vreg, self.readLabel()? escape); return
+            if str::equals(first, "call"):
+                self.parseCallArgs(false, -1)? escape; return
+            if str::equals(first, "call_ext"):
+                self.parseCallArgs(true, -1)? escape; return
+            if str::equals(first, "call_ind"):
+                self.parseCallInd(-1)? escape; return
+            if str::equals(first, "ret"):
+                self.program.emitRet(self.readVReg()? escape); return
+            escape self.makeError("unknown IR statement in .fir file")

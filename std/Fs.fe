@@ -1,0 +1,160 @@
+module std::fs
+
+import std::win
+import std::mem
+import std::alloc
+import std::str
+
+pub enum IoError:
+    OPEN_FAILED
+    STAT_FAILED
+    READ_FAILED
+    WRITE_FAILED
+    ALLOCATION_FAILED
+
+pub struct FileContent:
+    data: *u8
+    length: i64
+
+pub func readFileWith(allocator: alloc::IAllocator, path: *u8) -> FileContent ! IoError:
+    val handle = win::CreateFileA(path, win::GENERIC_READ, win::FILE_SHARE_READ, null, win::OPEN_EXISTING, win::FILE_ATTRIBUTE_NORMAL, null)
+    if (handle cast i64) == -1:
+        escape IoError::OPEN_FAILED
+    var file_size: i64 = 0
+    if win::GetFileSizeEx(handle, &file_size) == 0:
+        win::CloseHandle(handle)
+        escape IoError::STAT_FAILED
+    val buffer = allocator.allocate(file_size + 1)
+    if buffer == null:
+        win::CloseHandle(handle)
+        escape IoError::ALLOCATION_FAILED
+    var bytes_read: u32 = 0
+    if file_size > 0:
+        if win::ReadFile(handle, buffer, file_size cast u32, &bytes_read, null) == 0:
+            win::CloseHandle(handle)
+            escape IoError::READ_FAILED
+    buffer[file_size] = 0
+    win::CloseHandle(handle)
+    return FileContent { data: buffer, length: file_size }
+
+pub func readFile(path: *u8) -> FileContent ! IoError:
+    var default_arena = alloc::DefaultArenaAllocator::create()
+    return readFileWith(&default_arena, path)
+
+pub func writeFile(path: *u8, data: *u8, byte_length: i64) -> void ! IoError:
+    val handle = win::CreateFileA(path, win::GENERIC_WRITE, 0, null, win::CREATE_ALWAYS, win::FILE_ATTRIBUTE_NORMAL, null)
+    if (handle cast i64) == -1:
+        escape IoError::OPEN_FAILED
+    var bytes_written: u32 = 0
+    val succeeded = byte_length > 0 ? win::WriteFile(handle, data, byte_length cast u32, &bytes_written, null) : 1
+    win::CloseHandle(handle)
+    if succeeded == 0:
+        escape IoError::WRITE_FAILED
+    return
+
+pub func fileExists(path: *u8) -> bool:
+    val attributes = win::GetFileAttributesA(path)
+    return attributes != win::INVALID_FILE_ATTRIBUTES && (attributes & win::FILE_ATTRIBUTE_DIRECTORY) == 0
+
+pub func directoryExists(path: *u8) -> bool:
+    val attributes = win::GetFileAttributesA(path)
+    return attributes != win::INVALID_FILE_ATTRIBUTES && (attributes & win::FILE_ATTRIBUTE_DIRECTORY) != 0
+
+pub func fileModifiedTime(path: *u8) -> u64:
+    // WIN32_FILE_ATTRIBUTE_DATA layout: ftLastWriteTime sits at byte offset 20 (low u32) and 24 (high u32).
+    var attribute_data: [u8; 40]
+    val data_ptr = attribute_data cast *u8
+    if win::GetFileAttributesExA(path, 0, data_ptr) == 0:
+        return 0
+    val low_part  = (*(&data_ptr[20] cast *u32)) cast u64
+    val high_part = (*(&data_ptr[24] cast *u32)) cast u64
+    return (high_part << 32) | low_part
+
+pub func copyFile(source_path: *u8, destination_path: *u8) -> bool =
+    win::CopyFileA(source_path, destination_path, 0) != 0
+
+pub func deleteFile(path: *u8) -> bool = win::DeleteFileA(path) != 0
+
+pub func replaceFileAtomic(source_path: *u8, destination_path: *u8) -> bool:
+    val backup_path = str::concat(destination_path, ".old")
+    win::DeleteFileA(backup_path)
+    if win::MoveFileExA(source_path, destination_path, win::MOVEFILE_REPLACE_EXISTING) != 0:
+        return true
+    // On Windows, a running .exe cannot be overwritten directly, but it can be renamed aside first.
+    if win::MoveFileExA(destination_path, backup_path, win::MOVEFILE_REPLACE_EXISTING) != 0:
+        if win::MoveFileExA(source_path, destination_path, win::MOVEFILE_REPLACE_EXISTING) != 0:
+            return true
+    return false
+
+pub func pathDirectoryName(path: *u8) -> *u8:
+    var count = str::length(path)
+    while count > 0:
+        val ch = path[count - 1]
+        if ch == '\\' || ch == '/':
+            return count == 1 ? str::duplicateSlice(path, 1) : str::duplicateSlice(path, count - 1)
+        count -= 1
+    return "."
+
+pub func pathJoin(left: *u8, right: *u8) -> *u8:
+    val left_len = str::length(left)
+    if left_len == 0 || str::equals(left, "."):
+        return str::duplicate(right)
+    if left[left_len - 1] == '\\' || left[left_len - 1] == '/':
+        return str::concat(left, right)
+    return str::joinWithSeparator(left, "\\", right)
+
+pub func createDirectoryRecursive(path: *u8) -> bool:
+    if directoryExists(path):
+        return true
+    val path_len = str::length(path)
+    val scratch = str::duplicateSlice(path, path_len)
+    for index in 1..path_len:
+        if scratch[index] == '\\' || scratch[index] == '/':
+            val saved = scratch[index]
+            scratch[index] = 0
+            if !directoryExists(scratch) && !(index == 2 && scratch[1] == ':'):
+                win::CreateDirectoryA(scratch, null)
+            scratch[index] = saved
+    if directoryExists(path):
+        return true
+    return win::CreateDirectoryA(path, null) != 0
+
+pub func removeDirectoryRecursive(directory_path: *u8) -> bool:
+    if !directoryExists(directory_path):
+        return true
+    val pattern = pathJoin(directory_path, "*")
+    val find_data = mem::arenaAlloc(320)
+    val search_handle = win::FindFirstFileA(pattern, find_data)
+    if (search_handle cast i64) != -1:
+        while true:
+            val attributes = *(find_data cast *u32)
+            val entry_name = &find_data[44]
+            if !str::equals(entry_name, ".") && !str::equals(entry_name, ".."):
+                val full_path = pathJoin(directory_path, entry_name)
+                if (attributes & win::FILE_ATTRIBUTE_DIRECTORY) != 0:
+                    removeDirectoryRecursive(full_path)
+                else:
+                    win::DeleteFileA(full_path)
+            if win::FindNextFileA(search_handle, find_data) == 0:
+                break
+        win::FindClose(search_handle)
+    return win::RemoveDirectoryA(directory_path) != 0
+
+pub func walkDirectory(directory_path: *u8, callback: fn(*u8, bool)):
+    val pattern = pathJoin(directory_path, "*")
+    val find_data = mem::arenaAlloc(320)
+    val search_handle = win::FindFirstFileA(pattern, find_data)
+    if (search_handle cast i64) == -1:
+        return
+    while true:
+        val attributes = *(find_data cast *u32)
+        val entry_name = &find_data[44]
+        if !str::equals(entry_name, ".") && !str::equals(entry_name, ".."):
+            val full_path = pathJoin(directory_path, entry_name)
+            val is_directory = (attributes & win::FILE_ATTRIBUTE_DIRECTORY) != 0
+            callback(full_path, is_directory)
+            if is_directory:
+                walkDirectory(full_path, callback)
+        if win::FindNextFileA(search_handle, find_data) == 0:
+            break
+    win::FindClose(search_handle)

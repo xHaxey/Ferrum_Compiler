@@ -1,0 +1,105 @@
+module compiler::diagnostics
+
+import std::alloc
+import std::io
+
+const MAX_DIAGNOSTICS: i64 = 128
+
+pub enum ErrorPhase:
+    IO
+    LEXER
+    PARSER
+    MODULE_LOADER
+    TYPE_CHECKER
+    IR_LOWER
+    IR_CODEC
+    BACKEND
+    BUILD_SYSTEM
+
+pub struct Diagnostic:
+    phase: ErrorPhase
+    file_path: *u8
+    line: i64
+    message: *u8
+
+pub object CompilerError:
+    public:
+        func create(phase: ErrorPhase, file_path: *u8, line: i64, message: *u8) -> CompilerError:
+            return CompilerError {
+                phase: phase,
+                file_path: file_path,
+                line: line,
+                message: message
+            }
+
+        func createPhaseFailure(phase: ErrorPhase, message: *u8) -> CompilerError:
+            return CompilerError {
+                phase: phase,
+                file_path: null,
+                line: 0,
+                message: message
+            }
+
+        func phase(self) -> ErrorPhase = self.phase
+        func filePath(self) -> *u8 = self.file_path
+        func line(self) -> i64 = self.line
+        func message(self) -> *u8 = self.message
+
+        func printToStderr(self):
+            if self.file_path != null:
+                io::printError(self.file_path)
+                io::printError(":")
+                io::printErrorU64(self.line cast u64)
+                io::printError(": error: ")
+                io::printErrorLine(self.message)
+            else:
+                io::printErrorLine(self.message)
+
+    private:
+        phase: ErrorPhase
+        file_path: *u8
+        line: i64
+        message: *u8
+
+pub object DiagnosticBag:
+    public:
+        func create(allocator: alloc::IAllocator) -> DiagnosticBag:
+            val storage = allocator.allocate(MAX_DIAGNOSTICS * sizeof(Diagnostic)) cast *Diagnostic
+            return DiagnosticBag {
+                entries: storage,
+                entry_count: 0,
+                entry_capacity: storage != null ? MAX_DIAGNOSTICS : 0
+            }
+
+        func reportError(var self, phase: ErrorPhase, file_path: *u8, line: i64, message: *u8):
+            if self.entry_count >= self.entry_capacity:
+                return
+            val entry = &self.entries[self.entry_count]
+            self.entry_count += 1
+            entry.phase     = phase
+            entry.file_path = file_path
+            entry.line      = line
+            entry.message   = message
+
+        func reportGlobalError(var self, phase: ErrorPhase, message: *u8):
+            self.reportError(phase, null, 0, message)
+
+        func hasErrors(self) -> bool = self.entry_count > 0
+        func errorCount(self) -> i64 = self.entry_count
+
+        func printAll(self):
+            for index in 0..self.entry_count:
+                val entry = &self.entries[index]
+                if entry.file_path != null:
+                    io::printError(entry.file_path)
+                    io::printError(":")
+                    io::printErrorU64(entry.line cast u64)
+                    io::printError(": error: ")
+                    io::printErrorLine(entry.message)
+                else:
+                    io::printErrorLine(entry.message)
+
+    private:
+        entries: *Diagnostic
+        entry_count: i64
+        entry_capacity: i64

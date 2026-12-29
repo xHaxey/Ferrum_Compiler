@@ -1,0 +1,130 @@
+module std::str
+
+import std::mem
+import std::alloc
+
+pub func length(text: *u8) -> i64:
+    var count = 0
+    while text[count] != 0:
+        count += 1
+    return count
+
+pub func equals(left: *u8, right: *u8) -> bool:
+    var index = 0
+    while true:
+        val left_byte  = left[index]
+        val right_byte = right[index]
+        if left_byte != right_byte:
+            return false
+        if left_byte == 0:
+            return true
+        index += 1
+    return false
+
+pub func toLowerAscii(byte_value: u8) -> u8 = (byte_value >= 'A' && byte_value <= 'Z') ? (byte_value + 32) : byte_value
+pub func toUpperAscii(byte_value: u8) -> u8 = (byte_value >= 'a' && byte_value <= 'z') ? (byte_value - 32) : byte_value
+
+pub func equalsIgnoreCase(left: *u8, right: *u8) -> bool:
+    var index = 0
+    while true:
+        val left_byte  = toLowerAscii(left[index])
+        val right_byte = toLowerAscii(right[index])
+        if left_byte != right_byte:
+            return false
+        if left_byte == 0:
+            return true
+        index += 1
+    return false
+
+pub func startsWith(text: *u8, prefix: *u8) -> bool:
+    var index = 0
+    while prefix[index] != 0:
+        if text[index] != prefix[index]:
+            return false
+        index += 1
+    return true
+
+pub func endsWith(text: *u8, suffix: *u8) -> bool:
+    val text_len   = length(text)
+    val suffix_len = length(suffix)
+    if suffix_len > text_len:
+        return false
+    return equals(&text[text_len - suffix_len], suffix)
+
+pub func contains(haystack: *u8, needle: *u8) -> bool:
+    val haystack_len = length(haystack)
+    val needle_len   = length(needle)
+    if needle_len == 0:
+        return true
+    if needle_len > haystack_len:
+        return false
+    for start in 0..=(haystack_len - needle_len):
+        var matched = true
+        for offset in 0..needle_len:
+            if haystack[start + offset] != needle[offset]:
+                matched = false
+                break
+        if matched:
+            return true
+    return false
+
+pub func duplicateSliceWith(allocator: alloc::IAllocator, source: *u8, byte_length: i64) -> *u8:
+    val destination = allocator.allocate(byte_length + 1)
+    if destination == null:
+        return null
+    mem::copyMemory(destination, source, byte_length)
+    destination[byte_length] = 0
+    return destination
+
+pub func duplicateSlice(source: *u8, byte_length: i64) -> *u8:
+    val destination = mem::arenaAlloc(byte_length + 1)
+    mem::copyMemory(destination, source, byte_length)
+    destination[byte_length] = 0
+    return destination
+
+pub func duplicate(text: *u8) -> *u8 = duplicateSlice(text, length(text))
+
+pub func concat(left: *u8, right: *u8) -> *u8:
+    val left_len  = length(left)
+    val right_len = length(right)
+    val output = mem::arenaAlloc(left_len + right_len + 1)
+    mem::copyMemory(output, left, left_len)
+    mem::copyMemory(&output[left_len], right, right_len)
+    output[left_len + right_len] = 0
+    return output
+
+pub func joinWithSeparator(left: *u8, separator: *u8, right: *u8) -> *u8:
+    val left_len  = length(left)
+    val sep_len   = length(separator)
+    val right_len = length(right)
+    val output = mem::arenaAlloc(left_len + sep_len + right_len + 1)
+    mem::copyMemory(output, left, left_len)
+    mem::copyMemory(&output[left_len], separator, sep_len)
+    mem::copyMemory(&output[left_len + sep_len], right, right_len)
+    output[left_len + sep_len + right_len] = 0
+    return output
+
+pub func replaceExtension(path: *u8, new_extension: *u8) -> *u8:
+    val path_len = length(path)
+    var dot_pos = path_len
+    var index = path_len
+    while index > 0:
+        index -= 1
+        val ch = path[index]
+        if ch == '.':
+            dot_pos = index
+            break
+        if ch == '\\' || ch == '/':
+            break
+    val ext_len = length(new_extension)
+    val output = mem::arenaAlloc(dot_pos + ext_len + 1)
+    mem::copyMemory(output, path, dot_pos)
+    mem::copyMemory(&output[dot_pos], new_extension, ext_len)
+    output[dot_pos + ext_len] = 0
+    return output
+
+pub func trimTrailingLineEndings(text: *u8) -> *u8:
+    var count = length(text)
+    while count > 0 && (text[count - 1] == '\n' || text[count - 1] == '\r'):
+        count -= 1
+    return duplicateSlice(text, count)

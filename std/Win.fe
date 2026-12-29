@@ -1,0 +1,52 @@
+module std::win
+
+pub extern "kernel32.dll" func ExitProcess(exit_code: u32)
+pub extern "kernel32.dll" func GetStdHandle(handle_id: i64) -> *u8
+pub extern "kernel32.dll" func WriteFile(file_handle: *u8, buffer: *u8, byte_count: u32, bytes_written: *u32, overlapped: *u8) -> u32
+pub extern "kernel32.dll" func ReadFile(file_handle: *u8, buffer: *u8, byte_count: u32, bytes_read: *u32, overlapped: *u8) -> u32
+pub extern "kernel32.dll" func CreateFileA(path: *u8, desired_access: u32, share_mode: u32, security_attributes: *u8, creation_disposition: u32, flags_and_attributes: u32, template_handle: *u8) -> *u8
+pub extern "kernel32.dll" func GetFileSizeEx(file_handle: *u8, out_size: *i64) -> u32
+pub extern "kernel32.dll" func CloseHandle(handle: *u8) -> u32
+pub extern "kernel32.dll" func VirtualAlloc(address: *u8, byte_count: u64, allocation_type: u32, protection: u32) -> *u8
+pub extern "kernel32.dll" func VirtualFree(address: *u8, byte_count: u64, free_type: u32) -> u32
+pub extern "kernel32.dll" func GetProcessHeap() -> *u8
+pub extern "kernel32.dll" func HeapAlloc(heap_handle: *u8, flags: u32, byte_count: u64) -> *u8
+pub extern "kernel32.dll" func HeapReAlloc(heap_handle: *u8, flags: u32, memory_ptr: *u8, byte_count: u64) -> *u8
+pub extern "kernel32.dll" func HeapFree(heap_handle: *u8, flags: u32, memory_ptr: *u8) -> u32
+pub extern "kernel32.dll" func GetCommandLineA() -> *u8
+pub extern "kernel32.dll" func GetModuleFileNameA(module_handle: *u8, buffer: *u8, buffer_size: u32) -> u32
+pub extern "kernel32.dll" func FindFirstFileA(pattern: *u8, find_data: *u8) -> *u8
+pub extern "kernel32.dll" func FindNextFileA(search_handle: *u8, find_data: *u8) -> u32
+pub extern "kernel32.dll" func FindClose(search_handle: *u8) -> u32
+pub extern "kernel32.dll" func GetFileAttributesA(path: *u8) -> u32
+pub extern "kernel32.dll" func GetFileAttributesExA(path: *u8, info_level: u32, out_data: *u8) -> u32
+pub extern "kernel32.dll" func CreateDirectoryA(path: *u8, security_attributes: *u8) -> u32
+pub extern "kernel32.dll" func DeleteFileA(path: *u8) -> u32
+pub extern "kernel32.dll" func RemoveDirectoryA(path: *u8) -> u32
+pub extern "kernel32.dll" func CopyFileA(source_path: *u8, destination_path: *u8, fail_if_exists: u32) -> u32
+pub extern "kernel32.dll" func MoveFileExA(existing_path: *u8, new_path: *u8, flags: u32) -> u32
+pub extern "kernel32.dll" func CreatePipe(read_handle: **u8, write_handle: **u8, security_attributes: *u8, buffer_size: u32) -> u32
+pub extern "kernel32.dll" func SetHandleInformation(handle: *u8, mask: u32, flags: u32) -> u32
+pub extern "kernel32.dll" func CreateProcessA(application_name: *u8, command_line: *u8, process_attributes: *u8, thread_attributes: *u8, inherit_handles: u32, creation_flags: u32, environment: *u8, current_directory: *u8, startup_info: *u8, process_info: *u8) -> u32
+pub extern "kernel32.dll" func WaitForSingleObject(handle: *u8, timeout_ms: u32) -> u32
+pub extern "kernel32.dll" func GetExitCodeProcess(process_handle: *u8, out_exit_code: *u32) -> u32
+
+pub const STD_INPUT_HANDLE: i64          = -10
+pub const STD_OUTPUT_HANDLE: i64         = -11
+pub const STD_ERROR_HANDLE: i64          = -12
+pub const GENERIC_READ: u32              = 0x80000000
+pub const GENERIC_WRITE: u32             = 0x40000000
+pub const FILE_SHARE_READ: u32           = 1
+pub const CREATE_ALWAYS: u32             = 2
+pub const OPEN_EXISTING: u32             = 3
+pub const FILE_ATTRIBUTE_DIRECTORY: u32  = 0x10
+pub const FILE_ATTRIBUTE_NORMAL: u32     = 0x80
+pub const INVALID_FILE_ATTRIBUTES: u32   = 0xFFFFFFFF
+pub const MEM_COMMIT_RESERVE: u32        = 0x3000
+pub const MEM_RELEASE: u32               = 0x8000
+pub const PAGE_READWRITE: u32            = 4
+pub const HEAP_ZERO_MEMORY: u32          = 8
+pub const HANDLE_FLAG_INHERIT: u32       = 1
+pub const STARTF_USESTDHANDLES: u32      = 0x100
+pub const INFINITE: u32                  = 0xFFFFFFFF
+pub const MOVEFILE_REPLACE_EXISTING: u32 = 1

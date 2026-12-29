@@ -1,0 +1,628 @@
+module compiler::ast
+
+import std::alloc
+import std::str
+import compiler::lexer as lex
+import compiler::pe64Writer as pe64
+
+pub enum TypeKind:
+    VOID
+    BOOL
+    U8
+    U16
+    U32
+    U64
+    I64
+    PTR
+    FN_PTR
+    STRUCT
+    INTERFACE
+    ENUM
+    ARRAY
+    RESULT
+    INT_LIT
+    NULL
+    ERROR
+
+pub struct TypeList:
+    ty: *Type
+    next: *TypeList
+
+pub struct Type:
+    kind: TypeKind
+    size: i64
+    align: i64
+    elem: *Type
+    count: i64
+    name: *u8
+    decl: *u8
+    fn_params: *TypeList
+    fn_param_count: i64
+    fn_ret: *Type
+    ok_ty: *Type
+    err_ty: *Type
+
+pub enum TypeRefKind:
+    PRIM
+    NAMED
+    PTR
+    ARRAY
+    FN_PTR
+    RESULT
+
+pub struct TypeRef:
+    kind: TypeRefKind
+    ty: *Type
+    mod_alias: *u8
+    name: *u8
+    inner: *TypeRef
+    err_tref: *TypeRef
+    len_expr: *Expr
+    fn_params: *TypeRef
+    fn_param_count: i64
+    next: *TypeRef
+    file_path: *u8
+    line: i64
+
+pub enum ExprKind:
+    INT
+    BOOL
+    NULL
+    STR
+    IDENT
+    ENUM_VAL
+    UNARY
+    BINARY
+    CALL
+    CALL_INDIRECT
+    METHOD_CALL
+    IFACE_CALL
+    BOX_IFACE
+    INDEX
+    FIELD
+    CAST
+    SIZEOF
+    BLOCK
+    IF
+    STRUCT_LIT
+    MATCH
+    TRY_ESCAPE
+    CATCH
+
+pub enum PatKind:
+    WILDCARD
+    VAR
+    INT
+    BOOL
+    ENUM_VAR
+    RESULT_OK
+    RESULT_ERR
+
+pub struct FieldInit:
+    name: *u8
+    expr: *Expr
+    field_offset: i64
+    field_ty: *Type
+    file_path: *u8
+    line: i64
+    next: *FieldInit
+
+pub struct PatField:
+    kind: PatKind
+    name: *u8
+    is_mut: bool
+    int_val: i64
+    var_sym: *VarSym
+    field_offset: i64
+    field_ty: *Type
+    file_path: *u8
+    line: i64
+    next: *PatField
+
+pub struct MatchArm:
+    pat_kind: PatKind
+    pat_mod_alias: *u8
+    pat_name: *u8
+    pat_var_name: *u8
+    pat_is_mut: bool
+    pat_val: i64
+    pat_fields: *PatField
+    pat_field_count: i64
+    pat_var_sym: *VarSym
+    pat_enum_var: *EnumVar
+    inner_pat: *MatchArm
+    guard: *Expr
+    body: *Expr
+    file_path: *u8
+    line: i64
+    next: *MatchArm
+
+pub enum SymKind:
+    NONE
+    VAR
+    CONST
+    FN
+    EXTERN
+
+pub struct Expr:
+    kind: ExprKind
+    file_path: *u8
+    line: i64
+    ty: *Type
+    op: lex::TokenKind
+    int_val: i64
+    mod_alias: *u8
+    str_ptr: *u8
+    str_len: i64
+    var_name: *u8
+    auto_deref: bool
+    has_parens: bool
+    lhs: *Expr
+    rhs: *Expr
+    extra: *Expr
+    stmts: *Stmt
+    tref: *TypeRef
+    cmp_ty: *Type
+    sym_kind: SymKind
+    sym_ptr: *u8
+    field_inits: *FieldInit
+    arms: *MatchArm
+    enum_var: *EnumVar
+    tmp_disp: i64
+    next: *Expr
+
+pub enum StmtKind:
+    LET
+    ASSIGN
+    EXPR
+    WHILE
+    FOR
+    BREAK
+    CONTINUE
+    RETURN
+    ESCAPE
+
+pub struct Stmt:
+    kind: StmtKind
+    file_path: *u8
+    line: i64
+    name: *u8
+    is_mut: bool
+    is_inclusive: bool
+    wrap_result: bool
+    op: lex::TokenKind
+    tref: *TypeRef
+    lhs: *Expr
+    expr: *Expr
+    body: *Expr
+    var_sym: *VarSym
+    next: *Stmt
+
+pub struct VarSym:
+    name: *u8
+    is_mut: bool
+    ty: *Type
+    rbp_disp: i64
+    data_offset: i64
+    is_global: bool
+    is_addr_taken: bool
+    ir_vreg: i64
+    ir_local_offset: i64
+    ir_global_id: i64
+
+pub struct ConstDecl:
+    name: *u8
+    is_pub: bool
+    owner_mod: *Module
+    tref: *TypeRef
+    expr: *Expr
+    int_val: i64
+    ty: *Type
+    resolved: i64
+    file_path: *u8
+    line: i64
+    next: *ConstDecl
+
+pub struct EnumField:
+    tref: *TypeRef
+    ty: *Type
+    offset: i64
+    file_path: *u8
+    line: i64
+    next: *EnumField
+
+pub struct EnumVar:
+    name: *u8
+    expr: *Expr
+    int_val: i64
+    has_expr: bool
+    fields: *EnumField
+    field_count: i64
+    file_path: *u8
+    line: i64
+    next: *EnumVar
+
+pub struct EnumDecl:
+    name: *u8
+    is_pub: bool
+    owner_mod: *Module
+    variants: *EnumVar
+    variant_count: i64
+    is_adt: bool
+    resolved: i64
+    ty: *Type
+    file_path: *u8
+    line: i64
+    next: *EnumDecl
+
+pub struct FieldDecl:
+    name: *u8
+    is_pub: bool
+    owner_obj: *StructDecl
+    tref: *TypeRef
+    ty: *Type
+    offset: i64
+    file_path: *u8
+    line: i64
+    next: *FieldDecl
+
+pub struct ImplRef:
+    mod_alias: *u8
+    name: *u8
+    iface: *InterfaceDecl
+    file_path: *u8
+    line: i64
+    next: *ImplRef
+
+pub struct IfaceMethod:
+    name: *u8
+    self_is_mut: bool
+    params: *ParamDecl
+    param_count: i64
+    ret_tref: *TypeRef
+    ret_ty: *Type
+    slot_index: i64
+    file_path: *u8
+    line: i64
+    next: *IfaceMethod
+
+pub struct InterfaceDecl:
+    name: *u8
+    is_pub: bool
+    owner_mod: *Module
+    methods: *IfaceMethod
+    method_count: i64
+    ty: *Type
+    resolved: i64
+    file_path: *u8
+    line: i64
+    next: *InterfaceDecl
+
+pub struct VTableDecl:
+    obj: *StructDecl
+    iface: *InterfaceDecl
+    methods: **FnDecl
+    method_count: i64
+    ir_vt_id: i64
+    next: *VTableDecl
+
+pub struct StructDecl:
+    name: *u8
+    is_pub: bool
+    is_object: bool
+    owner_mod: *Module
+    base_mod_alias: *u8
+    base_name: *u8
+    base_decl: *StructDecl
+    impls: *ImplRef
+    fields: *FieldDecl
+    methods: *FnDecl
+    ty: *Type
+    resolved: i64
+    file_path: *u8
+    line: i64
+    next: *StructDecl
+
+pub struct GlobalDecl:
+    name: *u8
+    is_pub: bool
+    owner_mod: *Module
+    tref: *TypeRef
+    init_expr: *Expr
+    init_val: i64
+    ty: *Type
+    var_sym: *VarSym
+    ir_id: i64
+    file_path: *u8
+    line: i64
+    next: *GlobalDecl
+
+pub struct ParamDecl:
+    name: *u8
+    is_mut: bool
+    tref: *TypeRef
+    ty: *Type
+    var_sym: *VarSym
+    ptr_disp: i64
+    file_path: *u8
+    line: i64
+    next: *ParamDecl
+
+pub struct ExternDecl:
+    dll_name: *u8
+    name: *u8
+    is_pub: bool
+    owner_mod: *Module
+    params: *ParamDecl
+    param_count: i64
+    ret_tref: *TypeRef
+    ret_ty: *Type
+    pe_import: *pe64::PeImport
+    ir_id: i64
+    file_path: *u8
+    line: i64
+    next: *ExternDecl
+
+pub struct FnDecl:
+    name: *u8
+    is_pub: bool
+    owner_mod: *Module
+    owner_obj: *StructDecl
+    has_self: bool
+    self_is_mut: bool
+    is_override: bool
+    is_expr_body: bool
+    params: *ParamDecl
+    param_count: i64
+    ret_tref: *TypeRef
+    ret_ty: *Type
+    body: *Expr
+    text_offset: i64
+    frame_bytes: i64
+    has_sret: bool
+    sret_disp: i64
+    ir_id: i64
+    file_path: *u8
+    line: i64
+    next: *FnDecl
+    method_next: *FnDecl
+
+pub struct ModImport:
+    mod_name: *u8
+    alias: *u8
+    target: *Module
+    file_path: *u8
+    line: i64
+    next: *ModImport
+
+pub struct ModUse:
+    alias: *u8
+    sym_name: *u8
+    file_path: *u8
+    line: i64
+    next: *ModUse
+
+pub struct Module:
+    name: *u8
+    imports: *ModImport
+    uses: *ModUse
+    consts: *ConstDecl
+    enums: *EnumDecl
+    structs: *StructDecl
+    interfaces: *InterfaceDecl
+    globals: *GlobalDecl
+    externs: *ExternDecl
+    fns: *FnDecl
+    next: *Module
+
+pub func isIntType(ty: *Type) -> bool:
+    return match ty.kind:
+        TypeKind::U8      => true
+        TypeKind::U16     => true
+        TypeKind::U32     => true
+        TypeKind::U64     => true
+        TypeKind::I64     => true
+        TypeKind::INT_LIT => true
+        _                 => false
+
+pub func isSignedType(ty: *Type) -> bool = ty.kind == TypeKind::I64 || ty.kind == TypeKind::INT_LIT
+
+pub func isScalarType(ty: *Type) -> bool:
+    return match ty.kind:
+        TypeKind::VOID      => false
+        TypeKind::STRUCT    => false
+        TypeKind::INTERFACE => false
+        TypeKind::ARRAY     => false
+        TypeKind::RESULT    => false
+        TypeKind::ENUM      =>
+            val ed = ty.decl cast *EnumDecl
+            !ed.is_adt
+        _                   => true
+
+pub func typesEqual(left: *Type, right: *Type) -> bool:
+    if left == right:
+        return true
+    if left.kind == TypeKind::ERROR || right.kind == TypeKind::ERROR:
+        return true
+    if left.kind != right.kind:
+        return false
+    return match left.kind:
+        TypeKind::PTR       => typesEqual(left.elem, right.elem)
+        TypeKind::ARRAY     => left.count == right.count && typesEqual(left.elem, right.elem)
+        TypeKind::STRUCT    => left.decl == right.decl
+        TypeKind::INTERFACE => left.decl == right.decl
+        TypeKind::ENUM      => left.decl == right.decl
+        TypeKind::RESULT    => typesEqual(left.ok_ty, right.ok_ty) && typesEqual(left.err_ty, right.err_ty)
+        TypeKind::FN_PTR =>
+            if left.fn_param_count != right.fn_param_count || !typesEqual(left.fn_ret, right.fn_ret):
+                return false
+            var pa = left.fn_params
+            var pb = right.fn_params
+            while pa != null:
+                if !typesEqual(pa.ty, pb.ty):
+                    return false
+                pa = pa.next
+                pb = pb.next
+            true
+        _ => true
+
+pub func stmtAlwaysExits(stmt: *Stmt) -> bool:
+    if stmt == null:
+        return false
+    if stmt.kind == StmtKind::RETURN || stmt.kind == StmtKind::ESCAPE:
+        return true
+    if stmt.kind == StmtKind::EXPR:
+        return exprAlwaysExits(stmt.expr)
+    return false
+
+pub func exprAlwaysExits(expr: *Expr) -> bool:
+    if expr == null:
+        return false
+    if expr.kind == ExprKind::BLOCK:
+        var st = expr.stmts
+        while st != null:
+            if stmtAlwaysExits(st):
+                return true
+            st = st.next
+        return exprAlwaysExits(expr.rhs)
+    if expr.kind == ExprKind::IF:
+        if expr.extra == null:
+            return false
+        return exprAlwaysExits(expr.rhs) && exprAlwaysExits(expr.extra)
+    if expr.kind == ExprKind::MATCH:
+        if expr.arms == null:
+            return false
+        var arm = expr.arms
+        while arm != null:
+            if !exprAlwaysExits(arm.body):
+                return false
+            arm = arm.next
+        return true
+    return false
+
+pub object AstContext:
+    public:
+        allocator: alloc::IAllocator
+        void_type: *Type
+        bool_type: *Type
+        u8_type: *Type
+        u16_type: *Type
+        u32_type: *Type
+        u64_type: *Type
+        i64_type: *Type
+        int_lit_type: *Type
+        null_type: *Type
+        cstr_type: *Type
+        error_type: *Type
+        modules: *Module
+        root_module: *Module
+        vtables: *VTableDecl
+
+        func create(allocator: alloc::IAllocator) -> AstContext:
+            var ctx = AstContext {
+                allocator: allocator,
+                void_type: null,
+                bool_type: null,
+                u8_type: null,
+                u16_type: null,
+                u32_type: null,
+                u64_type: null,
+                i64_type: null,
+                int_lit_type: null,
+                null_type: null,
+                cstr_type: null,
+                error_type: null,
+                modules: null,
+                root_module: null,
+                vtables: null
+            }
+            ctx.void_type    = ctx.newType(TypeKind::VOID, 0, 1)
+            ctx.bool_type    = ctx.newType(TypeKind::BOOL, 1, 1)
+            ctx.u8_type      = ctx.newType(TypeKind::U8, 1, 1)
+            ctx.u16_type     = ctx.newType(TypeKind::U16, 2, 2)
+            ctx.u32_type     = ctx.newType(TypeKind::U32, 4, 4)
+            ctx.u64_type     = ctx.newType(TypeKind::U64, 8, 8)
+            ctx.i64_type     = ctx.newType(TypeKind::I64, 8, 8)
+            ctx.int_lit_type = ctx.newType(TypeKind::INT_LIT, 8, 8)
+            ctx.null_type    = ctx.newType(TypeKind::NULL, 8, 8)
+            ctx.cstr_type    = ctx.ptrType(ctx.u8_type)
+            ctx.error_type   = ctx.newType(TypeKind::ERROR, 8, 8)
+            return ctx
+
+        func newType(var self, kind: TypeKind, size: i64, align: i64) -> *Type:
+            val ty = self.allocator.allocate(sizeof(Type)) cast *Type
+            ty.kind  = kind
+            ty.size  = size
+            ty.align = align
+            return ty
+
+        func ptrType(var self, elem: *Type) -> *Type:
+            val ty = self.newType(TypeKind::PTR, 8, 8)
+            ty.elem = elem
+            return ty
+
+        func arrayType(var self, elem: *Type, count: i64) -> *Type:
+            val elem_align = elem.align < 1 ? 1 : elem.align
+            val ty = self.newType(TypeKind::ARRAY, elem.size * count, elem_align)
+            ty.elem  = elem
+            ty.count = count
+            return ty
+
+        func newExpr(var self, kind: ExprKind, file_path: *u8, line: i64) -> *Expr:
+            val ex = self.allocator.allocate(sizeof(Expr)) cast *Expr
+            ex.kind      = kind
+            ex.file_path = file_path
+            ex.line      = line
+            return ex
+
+        func newStmt(var self, kind: StmtKind, file_path: *u8, line: i64) -> *Stmt:
+            val st = self.allocator.allocate(sizeof(Stmt)) cast *Stmt
+            st.kind      = kind
+            st.file_path = file_path
+            st.line      = line
+            return st
+
+        func newTypeRef(var self, kind: TypeRefKind, file_path: *u8, line: i64) -> *TypeRef:
+            val tref = self.allocator.allocate(sizeof(TypeRef)) cast *TypeRef
+            tref.kind      = kind
+            tref.file_path = file_path
+            tref.line      = line
+            return tref
+
+        func createModule(var self, name: *u8) -> *Module:
+            val mod = self.allocator.allocate(sizeof(Module)) cast *Module
+            mod.name = name
+            if self.modules == null:
+                self.modules = mod
+            else:
+                var tail = self.modules
+                while tail.next != null:
+                    tail = tail.next
+                tail.next = mod
+            return mod
+
+        func findLoadedModule(self, name: *u8) -> *Module:
+            var mod = self.modules
+            while mod != null:
+                if str::equals(mod.name, name):
+                    return mod
+                mod = mod.next
+            return null
+
+        func addVTable(var self, vtable: *VTableDecl):
+            vtable.next = null
+            if self.vtables == null:
+                self.vtables = vtable
+            else:
+                var tail = self.vtables
+                while tail.next != null:
+                    tail = tail.next
+                tail.next = vtable
+
+        func findVTable(self, obj: *StructDecl, iface: *InterfaceDecl) -> *VTableDecl:
+            var vt = self.vtables
+            while vt != null:
+                if vt.obj == obj && vt.iface == iface:
+                    return vt
+                vt = vt.next
+            return null

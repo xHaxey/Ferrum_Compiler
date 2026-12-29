@@ -1,0 +1,324 @@
+module std::alloc
+
+import std::win
+import std::mem
+
+pub interface IAllocator:
+    func allocate(var self, byte_count: i64) -> *u8
+    func reallocate(var self, memory_ptr: *u8, old_size: i64, new_size: i64) -> *u8
+    func free(var self, memory_ptr: *u8)
+
+pub object DefaultArenaAllocator implements IAllocator:
+    public:
+        func create() -> DefaultArenaAllocator:
+            return DefaultArenaAllocator { tag: 0 }
+
+        func allocate(var self, byte_count: i64) -> *u8:
+            return mem::arenaAlloc(byte_count)
+
+        func reallocate(var self, memory_ptr: *u8, old_size: i64, new_size: i64) -> *u8:
+            val next_ptr = mem::arenaAlloc(new_size)
+            if memory_ptr != null && old_size > 0:
+                val copy_len = old_size < new_size ? old_size : new_size
+                mem::copyMemory(next_ptr, memory_ptr, copy_len)
+            return next_ptr
+
+        func free(var self, memory_ptr: *u8):
+            return
+
+    private:
+        tag: i64
+
+pub object ArenaAllocator implements IAllocator:
+    public:
+        func create(capacity_bytes: i64) -> ArenaAllocator:
+            val page_aligned = mem::alignUp(capacity_bytes < 4096 ? 4096 : capacity_bytes, 4096)
+            val base_ptr = win::VirtualAlloc(null, page_aligned cast u64, win::MEM_COMMIT_RESERVE, win::PAGE_READWRITE)
+            return ArenaAllocator {
+                base_ptr: base_ptr,
+                used_offset: 0,
+                capacity_bytes: base_ptr != null ? page_aligned : 0
+            }
+
+        func destroy(var self):
+            if self.base_ptr != null:
+                win::VirtualFree(self.base_ptr, 0, win::MEM_RELEASE)
+                self.base_ptr       = null
+                self.used_offset    = 0
+                self.capacity_bytes = 0
+
+        func reset(var self):
+            self.used_offset = 0
+
+        func allocate(var self, byte_count: i64) -> *u8:
+            val aligned = mem::alignUp(byte_count <= 0 ? 8 : byte_count, 8)
+            if self.base_ptr == null || self.used_offset + aligned > self.capacity_bytes:
+                return null
+            val result_ptr = &self.base_ptr[self.used_offset]
+            self.used_offset += aligned
+            return result_ptr
+
+        func reallocate(var self, memory_ptr: *u8, old_size: i64, new_size: i64) -> *u8:
+            val next_ptr = self.allocate(new_size)
+            if next_ptr == null:
+                return null
+            if memory_ptr != null && old_size > 0:
+                val copy_len = old_size < new_size ? old_size : new_size
+                mem::copyMemory(next_ptr, memory_ptr, copy_len)
+            return next_ptr
+
+        func free(var self, memory_ptr: *u8):
+            return
+
+        func usedBytes(self) -> i64 = self.used_offset
+        func capacityBytes(self) -> i64 = self.capacity_bytes
+
+    private:
+        base_ptr: *u8
+        used_offset: i64
+        capacity_bytes: i64
+
+pub object HeapAllocator implements IAllocator:
+    public:
+        func create() -> HeapAllocator = HeapAllocator { heap_handle: win::GetProcessHeap(), live_allocations: 0 }
+
+        func destroy(var self):
+            self.heap_handle      = null
+            self.live_allocations = 0
+
+        func allocate(var self, byte_count: i64) -> *u8:
+            val clamped = byte_count <= 0 ? 8 : byte_count
+            val result_ptr = win::HeapAlloc(self.heap_handle, win::HEAP_ZERO_MEMORY, clamped cast u64)
+            if result_ptr != null:
+                self.live_allocations += 1
+            return result_ptr
+
+        func reallocate(var self, memory_ptr: *u8, old_size: i64, new_size: i64) -> *u8:
+            if memory_ptr == null:
+                return self.allocate(new_size)
+            val clamped = new_size <= 0 ? 8 : new_size
+            return win::HeapReAlloc(self.heap_handle, win::HEAP_ZERO_MEMORY, memory_ptr, clamped cast u64)
+
+        func free(var self, memory_ptr: *u8):
+            if memory_ptr != null:
+                if win::HeapFree(self.heap_handle, 0, memory_ptr) != 0:
+                    self.live_allocations -= 1
+
+        func liveAllocationCount(self) -> i64 = self.live_allocations
+
+    private:
+        heap_handle: *u8
+        live_allocations: i64
+
+pub object PoolAllocator implements IAllocator:
+    public:
+        func create(block_size: i64, block_capacity: i64) -> PoolAllocator:
+            val aligned_block = mem::alignUp(block_size < 8 ? 8 : block_size, 8)
+            val clamped_cap   = block_capacity < 1 ? 1 : block_capacity
+            val total_bytes   = aligned_block * clamped_cap
+            val base_ptr = win::VirtualAlloc(null, total_bytes cast u64, win::MEM_COMMIT_RESERVE, win::PAGE_READWRITE)
+            if base_ptr == null:
+                return PoolAllocator {
+                    base_ptr: null,
+                    free_list_head: null,
+                    block_size: aligned_block,
+                    block_capacity: 0,
+                    used_blocks: 0
+                }
+            // Intrusive O(1) free list: first 8 bytes of each free block store the next free block pointer.
+            for index in 0..clamped_cap:
+                val slot_ptr = &base_ptr[index * aligned_block]
+                val next_slot = (index + 1 < clamped_cap) ? &base_ptr[(index + 1) * aligned_block] : null
+                *(slot_ptr cast **u8) = next_slot
+            return PoolAllocator {
+                base_ptr: base_ptr,
+                free_list_head: base_ptr,
+                block_size: aligned_block,
+                block_capacity: clamped_cap,
+                used_blocks: 0
+            }
+
+        func destroy(var self):
+            if self.base_ptr != null:
+                win::VirtualFree(self.base_ptr, 0, win::MEM_RELEASE)
+                self.base_ptr       = null
+                self.free_list_head = null
+                self.block_capacity = 0
+                self.used_blocks    = 0
+
+        func allocate(var self, byte_count: i64) -> *u8:
+            if byte_count > self.block_size || self.free_list_head == null:
+                return null
+            val slot_ptr = self.free_list_head
+            self.free_list_head = *(slot_ptr cast **u8)
+            mem::fillMemory(slot_ptr, 0, self.block_size)
+            self.used_blocks += 1
+            return slot_ptr
+
+        func reallocate(var self, memory_ptr: *u8, old_size: i64, new_size: i64) -> *u8:
+            if memory_ptr == null:
+                return self.allocate(new_size)
+            return new_size <= self.block_size ? memory_ptr : null
+
+        func free(var self, memory_ptr: *u8):
+            if memory_ptr == null:
+                return
+            *(memory_ptr cast **u8) = self.free_list_head
+            self.free_list_head = memory_ptr
+            self.used_blocks -= 1
+
+        func usedBlockCount(self) -> i64 = self.used_blocks
+        func freeBlockCount(self) -> i64 = self.block_capacity - self.used_blocks
+
+    private:
+        base_ptr: *u8
+        free_list_head: *u8
+        block_size: i64
+        block_capacity: i64
+        used_blocks: i64
+
+pub object ByteBuffer:
+    public:
+        func create(allocator: IAllocator, initial_capacity: i64) -> ByteBuffer:
+            val clamped_cap = initial_capacity < 16 ? 16 : initial_capacity
+            val buffer_ptr = allocator.allocate(clamped_cap)
+            return ByteBuffer {
+                allocator: allocator,
+                buffer_ptr: buffer_ptr,
+                byte_length: 0,
+                byte_capacity: buffer_ptr != null ? clamped_cap : 0
+            }
+
+        func destroy(var self):
+            if self.buffer_ptr != null:
+                self.allocator.free(self.buffer_ptr)
+                self.buffer_ptr    = null
+                self.byte_length   = 0
+                self.byte_capacity = 0
+
+        func clear(var self):
+            self.byte_length = 0
+
+        func reserve(var self, extra_bytes: i64):
+            if self.byte_length + extra_bytes <= self.byte_capacity:
+                return
+            var next_capacity = self.byte_capacity < 16 ? 16 : self.byte_capacity
+            while next_capacity < self.byte_length + extra_bytes:
+                next_capacity *= 2
+            val next_ptr = self.allocator.reallocate(self.buffer_ptr, self.byte_capacity, next_capacity)
+            if next_ptr == null:
+                return
+            self.buffer_ptr    = next_ptr
+            self.byte_capacity = next_capacity
+
+        func writeByte(var self, value: u8):
+            self.reserve(2)
+            if self.byte_length + 1 >= self.byte_capacity:
+                return
+            self.buffer_ptr[self.byte_length] = value
+            self.byte_length += 1
+            self.buffer_ptr[self.byte_length] = 0
+
+        func writeU16(var self, value: u16):
+            self.reserve(2)
+            if self.byte_length + 2 > self.byte_capacity:
+                return
+            *(&self.buffer_ptr[self.byte_length] cast *u16) = value
+            self.byte_length += 2
+
+        func writeU32(var self, value: u32):
+            self.reserve(4)
+            if self.byte_length + 4 > self.byte_capacity:
+                return
+            *(&self.buffer_ptr[self.byte_length] cast *u32) = value
+            self.byte_length += 4
+
+        func writeU64(var self, value: u64):
+            self.reserve(8)
+            if self.byte_length + 8 > self.byte_capacity:
+                return
+            *(&self.buffer_ptr[self.byte_length] cast *u64) = value
+            self.byte_length += 8
+
+        func writeBytes(var self, source: *u8, byte_count: i64):
+            if byte_count <= 0:
+                return
+            self.reserve(byte_count + 1)
+            if self.byte_length + byte_count >= self.byte_capacity:
+                return
+            mem::copyMemory(&self.buffer_ptr[self.byte_length], source, byte_count)
+            self.byte_length += byte_count
+            self.buffer_ptr[self.byte_length] = 0
+
+        func writeZeros(var self, byte_count: i64):
+            if byte_count <= 0:
+                return
+            self.reserve(byte_count)
+            if self.byte_length + byte_count > self.byte_capacity:
+                return
+            mem::fillMemory(&self.buffer_ptr[self.byte_length], 0, byte_count)
+            self.byte_length += byte_count
+
+        func writeCString(var self, text: *u8):
+            var text_length = 0
+            while text[text_length] != 0:
+                text_length += 1
+            self.writeBytes(text, text_length)
+
+        func writeU64Decimal(var self, var value: u64):
+            var digits: [u8; 32]
+            if value == 0:
+                self.writeByte('0')
+                return
+            var digit_count = 0
+            while value > 0:
+                digits[digit_count] = ('0' + (value % 10)) cast u8
+                value /= 10
+                digit_count += 1
+            while digit_count > 0:
+                digit_count -= 1
+                self.writeByte(digits[digit_count])
+
+        func writeI64Decimal(var self, value: i64):
+            if value < 0:
+                self.writeByte('-')
+                self.writeU64Decimal((0 cast u64) - (value cast u64))
+            else:
+                self.writeU64Decimal(value cast u64)
+
+        func writeHexByte(var self, byte_value: u8):
+            val raw = byte_value cast u64
+            self.writeByte(ByteBuffer::hexNibbleLower((raw >> 4) & 15))
+            self.writeByte(ByteBuffer::hexNibbleLower(raw & 15))
+
+        func alignTo(var self, alignment: i64):
+            val aligned = mem::alignUp(self.byte_length, alignment)
+            if aligned > self.byte_length:
+                self.writeZeros(aligned - self.byte_length)
+
+        func patchByte(var self, offset: i64, value: u8):
+            self.buffer_ptr[offset] = value
+
+        func patchU32(var self, offset: i64, value: u32):
+            *(&self.buffer_ptr[offset] cast *u32) = value
+
+        func patchU64(var self, offset: i64, value: u64):
+            *(&self.buffer_ptr[offset] cast *u64) = value
+
+        func asCString(var self) -> *u8:
+            self.reserve(1)
+            self.buffer_ptr[self.byte_length] = 0
+            return self.buffer_ptr
+
+        func data(self) -> *u8 = self.buffer_ptr
+        func length(self) -> i64 = self.byte_length
+        func capacity(self) -> i64 = self.byte_capacity
+
+    private:
+        allocator: IAllocator
+        buffer_ptr: *u8
+        byte_length: i64
+        byte_capacity: i64
+
+        func hexNibbleLower(nibble: u64) -> u8 =
+            (nibble < 10 ? (('0' cast u64) + nibble) : (('a' cast u64) + (nibble - 10))) cast u8

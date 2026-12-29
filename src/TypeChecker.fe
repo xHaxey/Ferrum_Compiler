@@ -1,0 +1,2153 @@
+module compiler::typeChecker
+
+import std::mem
+import std::alloc
+import std::str
+import compiler::diagnostics as diag
+import compiler::lexer as lex
+import compiler::ast
+
+const MAX_SCOPE_VARS: i64  = 512
+const MAX_SCOPE_DEPTH: i64 = 64
+
+pub object TypeChecker:
+    public:
+        func create(allocator: alloc::IAllocator, ast_ctx: *ast::AstContext, diagnostics: *diag::DiagnosticBag) -> TypeChecker:
+            return TypeChecker {
+                allocator: allocator,
+                ast_ctx: ast_ctx,
+                diagnostics: diagnostics,
+                scope_vars: allocator.allocate(MAX_SCOPE_VARS * 8) cast **ast::VarSym,
+                scope_count: 0,
+                scope_marks: allocator.allocate(MAX_SCOPE_DEPTH * 8) cast *i64,
+                scope_depth: 0,
+                current_fn: null,
+                current_obj: null,
+                current_mod: null,
+                current_local_bytes: 0,
+                loop_depth: 0
+            }
+
+        func checkProgram(var self) -> void ! diag::CompilerError:
+            self.ast_ctx.vtables = null
+
+            var m = self.ast_ctx.modules
+            while m != null:
+                self.validateModuleUses(m)
+                m = m.next
+
+            // Allocate shell types for structs, objects, interfaces, and enums
+            m = self.ast_ctx.modules
+            while m != null:
+                var sd = m.structs
+                while sd != null:
+                    val st = self.ast_ctx.newType(ast::TypeKind::STRUCT, 0, 1)
+                    st.name = sd.name
+                    st.decl = sd cast *u8
+                    sd.ty   = st
+                    sd = sd.next
+                var id = m.interfaces
+                while id != null:
+                    val it = self.ast_ctx.newType(ast::TypeKind::INTERFACE, 16, 8)
+                    it.name = id.name
+                    it.decl = id cast *u8
+                    id.ty   = it
+                    id = id.next
+                var ed = m.enums
+                while ed != null:
+                    val et = self.ast_ctx.newType(ast::TypeKind::ENUM, 8, 8)
+                    et.name = ed.name
+                    et.decl = ed cast *u8
+                    ed.ty   = et
+                    ed = ed.next
+                m = m.next
+
+            // Resolve simple (non-ADT) enums first so constants can reference them
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var ed = m.enums
+                while ed != null:
+                    if !ed.is_adt:
+                        self.resolveEnumLayout(ed)
+                    ed = ed.next
+                m = m.next
+
+            // Resolve constants
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var cd = m.consts
+                while cd != null:
+                    self.resolveConstDecl(cd)
+                    cd = cd.next
+                m = m.next
+
+            // Resolve struct/object layouts and ADT enum layouts
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var sd = m.structs
+                while sd != null:
+                    self.resolveStructLayout(sd)
+                    sd = sd.next
+                var ed = m.enums
+                while ed != null:
+                    self.resolveEnumLayout(ed)
+                    ed = ed.next
+                m = m.next
+
+            // Resolve globals
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var gd = m.globals
+                while gd != null:
+                    val gty = self.resolveType(gd.tref)
+                    if gty.kind == ast::TypeKind::VOID:
+                        self.reportError(gd.file_path, gd.line, "global variable cannot be void")
+                    gd.ty = gty
+                    if gd.init_expr != null:
+                        gd.init_val = self.evalConstExpr(gd.init_expr)
+                    val gvs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                    gvs.name      = gd.name
+                    gvs.is_mut    = true
+                    gvs.ty        = gty
+                    gvs.is_global = true
+                    gd.var_sym = gvs
+                    gd = gd.next
+                m = m.next
+
+            // Resolve signatures of interfaces, externs, functions, and object methods
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var id = m.interfaces
+                while id != null:
+                    var im = id.methods
+                    while im != null:
+                        var ip = im.params
+                        while ip != null:
+                            ip.ty = self.resolveType(ip.tref)
+                            ip = ip.next
+                        im.ret_ty = self.resolveType(im.ret_tref)
+                        im = im.next
+                    id = id.next
+                var xd = m.externs
+                while xd != null:
+                    var xp = xd.params
+                    while xp != null:
+                        xp.ty = self.resolveType(xp.tref)
+                        xp = xp.next
+                    xd.ret_ty = self.resolveType(xd.ret_tref)
+                    xd = xd.next
+                var fd = m.fns
+                while fd != null:
+                    var fp = fd.params
+                    while fp != null:
+                        fp.ty = self.resolveType(fp.tref)
+                        fp = fp.next
+                    fd.ret_ty = self.resolveType(fd.ret_tref)
+                    fd = fd.next
+                var sd = m.structs
+                while sd != null:
+                    if sd.is_object:
+                        var md = sd.methods
+                        while md != null:
+                            var mp = md.params
+                            while mp != null:
+                                mp.ty = self.resolveType(mp.tref)
+                                mp = mp.next
+                            if md.has_self:
+                                val sp = self.allocator.allocate(sizeof(ast::ParamDecl)) cast *ast::ParamDecl
+                                sp.name      = "self"
+                                sp.is_mut    = false
+                                sp.ty        = self.ast_ctx.ptrType(sd.ty)
+                                sp.file_path = md.file_path
+                                sp.line      = md.line
+                                sp.next      = md.params
+                                md.params    = sp
+                                md.param_count += 1
+                            md.ret_ty = self.resolveType(md.ret_tref)
+                            md = md.method_next
+                    sd = sd.next
+                m = m.next
+
+            // Validate overrides and build vtables for direct implements
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var sd = m.structs
+                while sd != null:
+                    if sd.is_object:
+                        var md = sd.methods
+                        while md != null:
+                            val base_m = sd.base_decl != null ? TypeChecker::findMethodInObj(sd.base_decl, md.name) : null
+                            if base_m != null && md.has_self && base_m.has_self:
+                                if !md.is_override:
+                                    self.reportError(md.file_path, md.line, "method overrides base method; mark with 'override'")
+                                elif md.self_is_mut != base_m.self_is_mut || md.param_count != base_m.param_count:
+                                    self.reportError(md.file_path, md.line, "override method signature does not match base method")
+                                else:
+                                    var cp = md.params.next
+                                    var bp = base_m.params.next
+                                    while cp != null:
+                                        if !ast::typesEqual(cp.ty, bp.ty):
+                                            self.reportError(md.file_path, md.line, "override method parameter type mismatch")
+                                        cp = cp.next
+                                        bp = bp.next
+                                    if !ast::typesEqual(md.ret_ty, base_m.ret_ty):
+                                        self.reportError(md.file_path, md.line, "override method return type mismatch")
+                            elif md.is_override:
+                                self.reportError(md.file_path, md.line, "'override' method does not match any base method")
+                            md = md.method_next
+
+                        var ir = sd.impls
+                        while ir != null:
+                            val id = self.findIfaceQ(ir.mod_alias, ir.name, ir.file_path, ir.line)
+                            if id == null:
+                                self.reportError(ir.file_path, ir.line, "unknown interface in 'implements'")
+                            else:
+                                ir.iface = id
+                                self.registerVTable(sd, id, ir.file_path, ir.line)
+                            ir = ir.next
+                    sd = sd.next
+                m = m.next
+
+            // Register inherited interface vtables (respecting overrides)
+            m = self.ast_ctx.modules
+            while m != null:
+                var sd = m.structs
+                while sd != null:
+                    if sd.is_object && sd.base_decl != null:
+                        var cur = sd.base_decl
+                        while cur != null:
+                            var ir = cur.impls
+                            while ir != null:
+                                if ir.iface != null:
+                                    self.registerVTable(sd, ir.iface, sd.file_path, sd.line)
+                                ir = ir.next
+                            cur = cur.base_decl
+                    sd = sd.next
+                m = m.next
+
+            // Type-check all function and method bodies (accumulating all errors across the program)
+            m = self.ast_ctx.modules
+            while m != null:
+                self.current_mod = m
+                var fd = m.fns
+                while fd != null:
+                    self.checkFunctionBody(fd)
+                    fd = fd.next
+                var sd = m.structs
+                while sd != null:
+                    if sd.is_object:
+                        var md = sd.methods
+                        while md != null:
+                            self.checkFunctionBody(md)
+                            md = md.method_next
+                    sd = sd.next
+                m = m.next
+
+            if self.diagnostics.hasErrors():
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::TYPE_CHECKER, "type checking failed")
+            return
+
+    private:
+        allocator: alloc::IAllocator
+        ast_ctx: *ast::AstContext
+        diagnostics: *diag::DiagnosticBag
+        scope_vars: **ast::VarSym
+        scope_count: i64
+        scope_marks: *i64
+        scope_depth: i64
+        current_fn: *ast::FnDecl
+        current_obj: *ast::StructDecl
+        current_mod: *ast::Module
+        current_local_bytes: i64
+        loop_depth: i64
+
+        func reportError(var self, file_path: *u8, line: i64, message: *u8):
+            self.diagnostics.reportError(diag::ErrorPhase::TYPE_CHECKER, file_path, line, message)
+
+        func scopePush(var self):
+            self.scope_marks[self.scope_depth] = self.scope_count
+            self.scope_depth += 1
+
+        func scopePop(var self):
+            self.scope_depth -= 1
+            self.scope_count = self.scope_marks[self.scope_depth]
+
+        func scopeAdd(var self, sym: *ast::VarSym):
+            if self.scope_count < MAX_SCOPE_VARS:
+                self.scope_vars[self.scope_count] = sym
+                self.scope_count += 1
+
+        func scopeFind(self, name: *u8) -> *ast::VarSym:
+            var idx = self.scope_count
+            while idx > 0:
+                idx -= 1
+                val sym = self.scope_vars[idx]
+                if str::equals(sym.name, name):
+                    return sym
+            return null
+
+        func allocLocalSlot(var self, ty: *ast::Type) -> i64:
+            val sz = mem::alignUp(ty.size < 8 ? 8 : ty.size, 8)
+            self.current_local_bytes += sz
+            return -self.current_local_bytes
+
+        // === Module symbol lookup ===
+
+        func findImportedMod(m: *ast::Module, alias: *u8) -> *ast::Module:
+            var imp = m.imports
+            while imp != null:
+                if str::equals(imp.alias, alias):
+                    return imp.target
+                imp = imp.next
+            return null
+
+        func findStructIn(m: *ast::Module, name: *u8) -> *ast::StructDecl:
+            var s = m.structs
+            while s != null:
+                if str::equals(s.name, name):
+                    return s
+                s = s.next
+            return null
+
+        func findIfaceIn(m: *ast::Module, name: *u8) -> *ast::InterfaceDecl:
+            var id = m.interfaces
+            while id != null:
+                if str::equals(id.name, name):
+                    return id
+                id = id.next
+            return null
+
+        func findEnumIn(m: *ast::Module, name: *u8) -> *ast::EnumDecl:
+            var e = m.enums
+            while e != null:
+                if str::equals(e.name, name):
+                    return e
+                e = e.next
+            return null
+
+        func findConstIn(m: *ast::Module, name: *u8) -> *ast::ConstDecl:
+            var c = m.consts
+            while c != null:
+                if str::equals(c.name, name):
+                    return c
+                c = c.next
+            return null
+
+        func findGlobalIn(m: *ast::Module, name: *u8) -> *ast::GlobalDecl:
+            var g = m.globals
+            while g != null:
+                if str::equals(g.name, name):
+                    return g
+                g = g.next
+            return null
+
+        func findFnIn(m: *ast::Module, name: *u8) -> *ast::FnDecl:
+            var f = m.fns
+            while f != null:
+                if str::equals(f.name, name):
+                    return f
+                f = f.next
+            return null
+
+        func findExternIn(m: *ast::Module, name: *u8) -> *ast::ExternDecl:
+            var x = m.externs
+            while x != null:
+                if str::equals(x.name, name):
+                    return x
+                x = x.next
+            return null
+
+        func findStructQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::StructDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val s = TypeChecker::findStructIn(tm, name)
+                if s != null && !s.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "struct is private to module")
+                    return null
+                return s
+            val local = TypeChecker::findStructIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val s = TypeChecker::findStructIn(tm, name)
+                        if s != null && s.is_pub:
+                            return s
+                u = u.next
+            return null
+
+        func findIfaceQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::InterfaceDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val id = TypeChecker::findIfaceIn(tm, name)
+                if id != null && !id.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "interface is private to module")
+                    return null
+                return id
+            val local = TypeChecker::findIfaceIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val id = TypeChecker::findIfaceIn(tm, name)
+                        if id != null && id.is_pub:
+                            return id
+                u = u.next
+            return null
+
+        func findEnumQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::EnumDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val e = TypeChecker::findEnumIn(tm, name)
+                if e != null && !e.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "enum is private to module")
+                    return null
+                return e
+            val local = TypeChecker::findEnumIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val e = TypeChecker::findEnumIn(tm, name)
+                        if e != null && e.is_pub:
+                            return e
+                u = u.next
+            return null
+
+        func findConstQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::ConstDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val c = TypeChecker::findConstIn(tm, name)
+                if c != null && !c.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "const is private to module")
+                    return null
+                return c
+            val local = TypeChecker::findConstIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val c = TypeChecker::findConstIn(tm, name)
+                        if c != null && c.is_pub:
+                            return c
+                u = u.next
+            return null
+
+        func findGlobalQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::GlobalDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val g = TypeChecker::findGlobalIn(tm, name)
+                if g != null && !g.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "global is private to module")
+                    return null
+                return g
+            val local = TypeChecker::findGlobalIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val g = TypeChecker::findGlobalIn(tm, name)
+                        if g != null && g.is_pub:
+                            return g
+                u = u.next
+            return null
+
+        func findFnQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::FnDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val f = TypeChecker::findFnIn(tm, name)
+                if f != null && !f.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "function is private to module")
+                    return null
+                return f
+            val local = TypeChecker::findFnIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val f = TypeChecker::findFnIn(tm, name)
+                        if f != null && f.is_pub:
+                            return f
+                u = u.next
+            return null
+
+        func findExternQ(var self, mod_alias: *u8, name: *u8, fl: *u8, ln: i64) -> *ast::ExternDecl:
+            if mod_alias != null:
+                val tm = TypeChecker::findImportedMod(self.current_mod, mod_alias)
+                if tm == null:
+                    self.reportError(fl, ln, "unknown module alias")
+                    return null
+                val x = TypeChecker::findExternIn(tm, name)
+                if x != null && !x.is_pub && tm != self.current_mod:
+                    self.reportError(fl, ln, "extern function is private to module")
+                    return null
+                return x
+            val local = TypeChecker::findExternIn(self.current_mod, name)
+            if local != null:
+                return local
+            var u = self.current_mod.uses
+            while u != null:
+                if str::equals(u.sym_name, name) || str::equals(u.sym_name, "*"):
+                    val tm = TypeChecker::findImportedMod(self.current_mod, u.alias)
+                    if tm != null:
+                        val x = TypeChecker::findExternIn(tm, name)
+                        if x != null && x.is_pub:
+                            return x
+                u = u.next
+            return null
+
+        func findField(sd: *ast::StructDecl, fname: *u8) -> *ast::FieldDecl:
+            var f = sd.fields
+            while f != null:
+                if str::equals(f.name, fname):
+                    return f
+                f = f.next
+            return null
+
+        func objExtends(derived: *ast::StructDecl, base: *ast::StructDecl) -> bool:
+            var cur = derived
+            while cur != null:
+                if cur == base:
+                    return true
+                cur = cur.base_decl
+            return false
+
+        func findMethodInObj(sd: *ast::StructDecl, name: *u8) -> *ast::FnDecl:
+            var cur = sd
+            while cur != null:
+                var m = cur.methods
+                while m != null:
+                    if str::equals(m.name, name):
+                        return m
+                    m = m.method_next
+                cur = cur.base_decl
+            return null
+
+        func findIfaceMethod(id: *ast::InterfaceDecl, name: *u8) -> *ast::IfaceMethod:
+            var m = id.methods
+            while m != null:
+                if str::equals(m.name, name):
+                    return m
+                m = m.next
+            return null
+
+        // === Constant evaluator ===
+
+        func evalConstExpr(var self, ex: *ast::Expr) -> i64:
+            val k = ex.kind
+            val fl = ex.file_path
+            val ln = ex.line
+
+            if k == ast::ExprKind::INT || k == ast::ExprKind::BOOL:
+                return ex.int_val
+            if k == ast::ExprKind::NULL:
+                return 0
+            if k == ast::ExprKind::IDENT:
+                val cd = self.findConstQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if cd == null:
+                    self.reportError(fl, ln, "undefined constant in constant expression")
+                    return 0
+                if cd.resolved == 0:
+                    self.resolveConstDecl(cd)
+                return cd.int_val
+            if k == ast::ExprKind::ENUM_VAL:
+                if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
+                    val cd = self.findConstQ(ex.str_ptr, ex.var_name, fl, ln)
+                    if cd == null:
+                        self.reportError(fl, ln, "undefined constant in module")
+                        return 0
+                    if cd.resolved == 0:
+                        self.resolveConstDecl(cd)
+                    return cd.int_val
+                val ed = self.findEnumQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if ed == null:
+                    self.reportError(fl, ln, "undefined enum in constant expression")
+                    return 0
+                var ev = ed.variants
+                while ev != null:
+                    if str::equals(ev.name, ex.var_name):
+                        return ev.int_val
+                    ev = ev.next
+                self.reportError(fl, ln, "undefined enum variant")
+                return 0
+            if k == ast::ExprKind::SIZEOF:
+                return self.resolveType(ex.tref).size
+            if k == ast::ExprKind::UNARY:
+                val v = self.evalConstExpr(ex.lhs)
+                if ex.op == lex::TokenKind::MINUS:
+                    return -v
+                if ex.op == lex::TokenKind::TILDE:
+                    return ~v
+                if ex.op == lex::TokenKind::BANG:
+                    return v == 0 ? 1 : 0
+                self.reportError(fl, ln, "unsupported unary operator in constant expression")
+                return 0
+            if k == ast::ExprKind::BINARY:
+                val bop = ex.op
+                val a = self.evalConstExpr(ex.lhs)
+                val b = self.evalConstExpr(ex.rhs)
+                if bop == lex::TokenKind::PLUS:
+                    return a + b
+                if bop == lex::TokenKind::MINUS:
+                    return a - b
+                if bop == lex::TokenKind::STAR:
+                    return a * b
+                if bop == lex::TokenKind::SLASH:
+                    if b == 0:
+                        self.reportError(fl, ln, "division by zero")
+                        return 0
+                    return a / b
+                if bop == lex::TokenKind::PERCENT:
+                    if b == 0:
+                        self.reportError(fl, ln, "modulo by zero")
+                        return 0
+                    return a % b
+                if bop == lex::TokenKind::AMP:
+                    return a & b
+                if bop == lex::TokenKind::PIPE:
+                    return a | b
+                if bop == lex::TokenKind::CARET:
+                    return a ^ b
+                if bop == lex::TokenKind::SHL:
+                    return a << b
+                if bop == lex::TokenKind::SHR:
+                    return a >> b
+                self.reportError(fl, ln, "unsupported binary operator in constant expression")
+                return 0
+            if k == ast::ExprKind::CAST:
+                return self.evalConstExpr(ex.lhs)
+            self.reportError(fl, ln, "expression is not a compile-time constant")
+            return 0
+
+        // === Type resolution ===
+
+        func ensureTypeLayout(var self, t: *ast::Type):
+            if t == null:
+                return
+            if t.kind == ast::TypeKind::STRUCT:
+                self.resolveStructLayout(t.decl cast *ast::StructDecl)
+            elif t.kind == ast::TypeKind::ENUM:
+                self.resolveEnumLayout(t.decl cast *ast::EnumDecl)
+            elif t.kind == ast::TypeKind::ARRAY:
+                self.ensureTypeLayout(t.elem)
+            elif t.kind == ast::TypeKind::RESULT:
+                self.ensureTypeLayout(t.ok_ty)
+                self.ensureTypeLayout(t.err_ty)
+
+        func resolveType(var self, tref: *ast::TypeRef) -> *ast::Type:
+            if tref == null:
+                return self.ast_ctx.void_type
+            return match tref.kind:
+                ast::TypeRefKind::PRIM => tref.ty
+                ast::TypeRefKind::PTR  => self.ast_ctx.ptrType(self.resolveType(tref.inner))
+                ast::TypeRefKind::ARRAY =>
+                    val elem = self.resolveType(tref.inner)
+                    self.ensureTypeLayout(elem)
+                    val cnt = self.evalConstExpr(tref.len_expr)
+                    if cnt <= 0:
+                        self.reportError(tref.file_path, tref.line, "array length must be positive")
+                        return self.ast_ctx.error_type
+                    self.ast_ctx.arrayType(elem, cnt)
+                ast::TypeRefKind::RESULT =>
+                    val ok_t  = self.resolveType(tref.inner)
+                    val err_t = self.resolveType(tref.err_tref)
+                    if err_t.kind == ast::TypeKind::VOID:
+                        self.reportError(tref.file_path, tref.line, "error type in 'T ! E' cannot be void")
+                        return self.ast_ctx.error_type
+                    self.ensureTypeLayout(ok_t)
+                    self.ensureTypeLayout(err_t)
+                    val ok_sz  = ok_t.kind == ast::TypeKind::VOID ? 0 : ok_t.size
+                    val err_sz = err_t.size
+                    val pay_sz = ok_sz > err_sz ? ok_sz : err_sz
+                    val total  = mem::alignUp(8 + pay_sz, 8)
+                    val rt = self.ast_ctx.newType(ast::TypeKind::RESULT, total, 8)
+                    rt.ok_ty  = ok_t
+                    rt.err_ty = err_t
+                    rt
+                ast::TypeRefKind::FN_PTR =>
+                    val t = self.ast_ctx.newType(ast::TypeKind::FN_PTR, 8, 8)
+                    var ph: *ast::TypeList = null
+                    var pt: *ast::TypeList = null
+                    var pr = tref.fn_params
+                    while pr != null:
+                        val n = self.allocator.allocate(sizeof(ast::TypeList)) cast *ast::TypeList
+                        n.ty = self.resolveType(pr)
+                        if ph == null:
+                            ph = n
+                        else:
+                            pt.next = n
+                        pt = n
+                        pr = pr.next
+                    t.fn_params      = ph
+                    t.fn_param_count = tref.fn_param_count
+                    t.fn_ret         = tref.inner != null ? self.resolveType(tref.inner) : self.ast_ctx.void_type
+                    t
+                ast::TypeRefKind::NAMED =>
+                    val sd = self.findStructQ(tref.mod_alias, tref.name, tref.file_path, tref.line)
+                    if sd != null:
+                        return sd.ty
+                    val id = self.findIfaceQ(tref.mod_alias, tref.name, tref.file_path, tref.line)
+                    if id != null:
+                        return id.ty
+                    val ed = self.findEnumQ(tref.mod_alias, tref.name, tref.file_path, tref.line)
+                    if ed != null:
+                        return ed.ty
+                    self.reportError(tref.file_path, tref.line, "unknown type name")
+                    self.ast_ctx.error_type
+
+        func resolveEnumLayout(var self, ed: *ast::EnumDecl):
+            if ed.resolved == 2:
+                return
+            if ed.resolved == 1:
+                self.reportError(ed.file_path, ed.line, "recursive enum definition by value (use *T)")
+                return
+            ed.resolved = 1
+            val saved_mod = self.current_mod
+            self.current_mod = ed.owner_mod
+            var next_v = 0
+            var max_sz = 8
+            var ev = ed.variants
+            while ev != null:
+                if ev.has_expr:
+                    next_v = self.evalConstExpr(ev.expr)
+                ev.int_val = next_v
+                next_v += 1
+                if ed.is_adt:
+                    var cur_off = 8
+                    var ef = ev.fields
+                    while ef != null:
+                        val ft = self.resolveType(ef.tref)
+                        self.ensureTypeLayout(ft)
+                        if ft.kind == ast::TypeKind::VOID:
+                            self.reportError(ef.file_path, ef.line, "enum variant field cannot have type void")
+                        cur_off = mem::alignUp(cur_off, ft.align < 1 ? 1 : ft.align)
+                        ef.ty     = ft
+                        ef.offset = cur_off
+                        cur_off += ft.size
+                        ef = ef.next
+                    if cur_off > max_sz:
+                        max_sz = cur_off
+                ev = ev.next
+            val et = ed.ty
+            et.size  = mem::alignUp(max_sz, 8)
+            et.align = 8
+            self.current_mod = saved_mod
+            ed.resolved = 2
+
+        func resolveStructLayout(var self, sd: *ast::StructDecl):
+            if sd.resolved == 2:
+                return
+            if sd.resolved == 1:
+                self.reportError(sd.file_path, sd.line, "recursive struct/object definition by value (use *T)")
+                return
+            sd.resolved = 1
+            val saved_mod = self.current_mod
+            self.current_mod = sd.owner_mod
+            var cur_off = 0
+            var max_al = 1
+
+            if sd.base_name != null:
+                val base = self.findStructQ(sd.base_mod_alias, sd.base_name, sd.file_path, sd.line)
+                if base == null || !base.is_object:
+                    self.reportError(sd.file_path, sd.line, "base type in 'extends' must be an object")
+                else:
+                    sd.base_decl = base
+                    self.resolveStructLayout(base)
+                    cur_off = base.ty.size
+                    max_al  = base.ty.align > 1 ? base.ty.align : 1
+                    var bhead: *ast::FieldDecl = null
+                    var btail: *ast::FieldDecl = null
+                    var bf = base.fields
+                    while bf != null:
+                        val cf = self.allocator.allocate(sizeof(ast::FieldDecl)) cast *ast::FieldDecl
+                        *cf = *bf
+                        cf.next = null
+                        if bhead == null:
+                            bhead = cf
+                        else:
+                            btail.next = cf
+                        btail = cf
+                        bf = bf.next
+                    if btail != null:
+                        btail.next = sd.fields
+                        sd.fields  = bhead
+
+            var fd = sd.fields
+            while fd != null:
+                if fd.ty != null:
+                    fd = fd.next
+                    continue
+                val ft = self.resolveType(fd.tref)
+                self.ensureTypeLayout(ft)
+                if ft.kind == ast::TypeKind::VOID:
+                    self.reportError(fd.file_path, fd.line, "struct field cannot have type void")
+                val fal = ft.align < 1 ? 1 : ft.align
+                if fal > max_al:
+                    max_al = fal
+                cur_off = mem::alignUp(cur_off, fal)
+                fd.ty     = ft
+                fd.offset = cur_off
+                cur_off += ft.size
+                fd = fd.next
+            cur_off = mem::alignUp(cur_off, max_al)
+            val st = sd.ty
+            st.size  = cur_off
+            st.align = max_al
+            self.current_mod = saved_mod
+            sd.resolved = 2
+
+        func resolveConstDecl(var self, cd: *ast::ConstDecl):
+            if cd.resolved == 2:
+                return
+            if cd.resolved == 1:
+                self.reportError(cd.file_path, cd.line, "cyclic constant definition")
+                return
+            cd.resolved = 1
+            val saved_mod = self.current_mod
+            self.current_mod = cd.owner_mod
+            cd.int_val = self.evalConstExpr(cd.expr)
+            cd.ty = cd.tref != null ? self.resolveType(cd.tref) : self.ast_ctx.int_lit_type
+            self.current_mod = saved_mod
+            cd.resolved = 2
+
+        // === Type coercion and unification ===
+
+        func materializeType(self, t: *ast::Type) -> *ast::Type:
+            if t.kind == ast::TypeKind::INT_LIT:
+                return self.ast_ctx.i64_type
+            if t.kind == ast::TypeKind::NULL:
+                return self.ast_ctx.cstr_type
+            return t
+
+        func canCoerce(self, expected: *ast::Type, actual: *ast::Type) -> bool:
+            if expected.kind == ast::TypeKind::ERROR || actual.kind == ast::TypeKind::ERROR:
+                return true
+            if ast::typesEqual(expected, actual):
+                return true
+            if actual.kind == ast::TypeKind::INT_LIT && ast::isIntType(expected):
+                return true
+            if actual.kind == ast::TypeKind::NULL && expected.kind == ast::TypeKind::PTR:
+                return true
+            if expected.kind == ast::TypeKind::PTR && actual.kind == ast::TypeKind::PTR:
+                if expected.elem.kind == ast::TypeKind::STRUCT && actual.elem.kind == ast::TypeKind::STRUCT:
+                    val bsd = expected.elem.decl cast *ast::StructDecl
+                    val dsd = actual.elem.decl cast *ast::StructDecl
+                    if bsd.is_object && dsd.is_object && TypeChecker::objExtends(dsd, bsd):
+                        return true
+            if expected.kind == ast::TypeKind::INTERFACE && actual.kind == ast::TypeKind::PTR && actual.elem.kind == ast::TypeKind::STRUCT:
+                val sd = actual.elem.decl cast *ast::StructDecl
+                val id = expected.decl cast *ast::InterfaceDecl
+                if self.ast_ctx.findVTable(sd, id) != null:
+                    return true
+            return false
+
+        func coerceExpr(var self, ex: *ast::Expr, expected: *ast::Type) -> *ast::Expr:
+            if expected.kind == ast::TypeKind::INTERFACE && ex.ty.kind == ast::TypeKind::PTR && ex.ty.elem.kind == ast::TypeKind::STRUCT:
+                val sd = ex.ty.elem.decl cast *ast::StructDecl
+                val id = expected.decl cast *ast::InterfaceDecl
+                val vt = self.ast_ctx.findVTable(sd, id)
+                if vt != null:
+                    val bx = self.ast_ctx.newExpr(ast::ExprKind::BOX_IFACE, ex.file_path, ex.line)
+                    bx.lhs      = ex
+                    bx.sym_ptr  = vt cast *u8
+                    bx.ty       = expected
+                    bx.tmp_disp = self.allocLocalSlot(expected)
+                    return bx
+            return ex
+
+        func unifyTypes(self, a: *ast::Type, b: *ast::Type) -> *ast::Type:
+            if a.kind == ast::TypeKind::ERROR:
+                return b
+            if b.kind == ast::TypeKind::ERROR:
+                return a
+            if ast::typesEqual(a, b):
+                return a
+            if self.canCoerce(a, b):
+                return a
+            if self.canCoerce(b, a):
+                return b
+            return null
+
+        func fnDeclType(var self, fnd: *ast::FnDecl) -> *ast::Type:
+            val t = self.ast_ctx.newType(ast::TypeKind::FN_PTR, 8, 8)
+            var ph: *ast::TypeList = null
+            var pt: *ast::TypeList = null
+            var fp = fnd.params
+            while fp != null:
+                val n = self.allocator.allocate(sizeof(ast::TypeList)) cast *ast::TypeList
+                n.ty = fp.ty
+                if ph == null:
+                    ph = n
+                else:
+                    pt.next = n
+                pt = n
+                fp = fp.next
+            t.fn_params      = ph
+            t.fn_param_count = fnd.param_count
+            t.fn_ret         = fnd.ret_ty
+            return t
+
+        func isImmutableSelfExpr(self, ex: *ast::Expr) -> bool:
+            if self.current_fn == null || !self.current_fn.has_self || self.current_fn.self_is_mut:
+                return false
+            if ex.kind == ast::ExprKind::IDENT && str::equals(ex.str_ptr, "self"):
+                return true
+            if ex.kind == ast::ExprKind::FIELD || ex.kind == ast::ExprKind::INDEX:
+                return self.isImmutableSelfExpr(ex.lhs)
+            return false
+
+        func checkAssignable(var self, lhs: *ast::Expr):
+            if lhs.ty != null && lhs.ty.kind == ast::TypeKind::ERROR:
+                return
+            if self.isImmutableSelfExpr(lhs):
+                self.reportError(lhs.file_path, lhs.line, "cannot modify field through immutable 'self' (use 'var self')")
+                return
+            val k = lhs.kind
+            if k == ast::ExprKind::IDENT:
+                if lhs.sym_kind != ast::SymKind::VAR:
+                    self.reportError(lhs.file_path, lhs.line, "cannot assign to non-variable")
+                    return
+                val vs = lhs.sym_ptr cast *ast::VarSym
+                if !vs.is_mut:
+                    self.reportError(lhs.file_path, lhs.line, "cannot assign to immutable variable (declare with 'var')")
+                return
+            if (k == ast::ExprKind::UNARY && lhs.op == lex::TokenKind::STAR) || k == ast::ExprKind::INDEX:
+                return
+            if k == ast::ExprKind::FIELD:
+                if lhs.auto_deref:
+                    return
+                self.checkAssignable(lhs.lhs)
+                return
+            self.reportError(lhs.file_path, lhs.line, "expression is not assignable (not an lvalue)")
+
+        func isLvalue(ex: *ast::Expr) -> bool:
+            val k = ex.kind
+            if k == ast::ExprKind::IDENT:
+                return ex.sym_kind == ast::SymKind::VAR
+            return (k == ast::ExprKind::UNARY && ex.op == lex::TokenKind::STAR) || k == ast::ExprKind::INDEX || k == ast::ExprKind::FIELD
+
+        // === Pattern checking ===
+
+        func checkSubPattern(var self, pat: *ast::MatchArm, st: *ast::Type, cov_true: *bool, cov_false: *bool, covered: *u8) -> bool:
+            if st.kind == ast::TypeKind::ERROR:
+                return true
+            val pk = pat.pat_kind
+            if pk == ast::PatKind::WILDCARD:
+                return true
+            if pk == ast::PatKind::VAR:
+                val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                vs.name      = pat.pat_name
+                vs.is_mut    = pat.pat_is_mut
+                vs.ty        = st
+                vs.rbp_disp  = self.allocLocalSlot(st)
+                vs.is_global = false
+                pat.pat_var_sym = vs
+                self.scopeAdd(vs)
+                return true
+            if pk == ast::PatKind::INT:
+                if !ast::isIntType(st):
+                    self.reportError(pat.file_path, pat.line, "integer pattern requires integer match value")
+                return false
+            if pk == ast::PatKind::BOOL:
+                if st.kind != ast::TypeKind::BOOL:
+                    self.reportError(pat.file_path, pat.line, "bool pattern requires bool match value")
+                if cov_true != null && cov_false != null:
+                    if pat.pat_val != 0:
+                        *cov_true = true
+                    else:
+                        *cov_false = true
+                return false
+            if pk == ast::PatKind::ENUM_VAR:
+                if st.kind != ast::TypeKind::ENUM:
+                    self.reportError(pat.file_path, pat.line, "enum pattern requires enum match value")
+                    return false
+                val ed_scrut = st.decl cast *ast::EnumDecl
+                val ed = self.findEnumQ(pat.pat_mod_alias, pat.pat_name, pat.file_path, pat.line)
+                if ed == null || ed != ed_scrut:
+                    self.reportError(pat.file_path, pat.line, "match pattern enum type mismatch")
+                    return false
+                var vidx = 0
+                var ev = ed.variants
+                var matched_ev: *ast::EnumVar = null
+                while ev != null:
+                    if str::equals(ev.name, pat.pat_var_name):
+                        matched_ev = ev
+                        break
+                    vidx += 1
+                    ev = ev.next
+                if matched_ev == null:
+                    self.reportError(pat.file_path, pat.line, "unknown enum variant in match pattern")
+                    return false
+                if pat.pat_field_count != matched_ev.field_count:
+                    self.reportError(pat.file_path, pat.line, "wrong number of fields in enum pattern")
+                    return false
+                pat.pat_enum_var = matched_ev
+                pat.pat_val      = matched_ev.int_val
+
+                var irrefutable = true
+                var pf = pat.pat_fields
+                var ef = matched_ev.fields
+                while pf != null:
+                    pf.field_offset = ef.offset
+                    pf.field_ty     = ef.ty
+                    if pf.kind == ast::PatKind::VAR:
+                        val pvs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                        pvs.name      = pf.name
+                        pvs.is_mut    = pf.is_mut
+                        pvs.ty        = ef.ty
+                        pvs.rbp_disp  = self.allocLocalSlot(ef.ty)
+                        pvs.is_global = false
+                        pf.var_sym = pvs
+                        self.scopeAdd(pvs)
+                    elif pf.kind == ast::PatKind::INT:
+                        if !ast::isIntType(ef.ty):
+                            self.reportError(pf.file_path, pf.line, "integer sub-pattern requires integer field")
+                        irrefutable = false
+                    elif pf.kind == ast::PatKind::BOOL:
+                        if ef.ty.kind != ast::TypeKind::BOOL:
+                            self.reportError(pf.file_path, pf.line, "bool sub-pattern requires bool field")
+                        irrefutable = false
+                    pf = pf.next
+                    ef = ef.next
+                if irrefutable && covered != null:
+                    covered[vidx] = 1
+                return false
+            self.reportError(pat.file_path, pat.line, "invalid pattern for this type")
+            return false
+
+        // === Expression type checking ===
+
+        func failExpr(var self, ex: *ast::Expr, message: *u8) -> *ast::Type:
+            self.reportError(ex.file_path, ex.line, message)
+            ex.ty = self.ast_ctx.error_type
+            return self.ast_ctx.error_type
+
+        func checkExpr(var self, ex: *ast::Expr) -> *ast::Type:
+            val k = ex.kind
+            val fl = ex.file_path
+            val ln = ex.line
+
+            if k == ast::ExprKind::INT:
+                ex.ty = self.ast_ctx.int_lit_type; return self.ast_ctx.int_lit_type
+            if k == ast::ExprKind::BOOL:
+                ex.ty = self.ast_ctx.bool_type; return self.ast_ctx.bool_type
+            if k == ast::ExprKind::NULL:
+                ex.ty = self.ast_ctx.null_type; return self.ast_ctx.null_type
+            if k == ast::ExprKind::STR:
+                ex.ty = self.ast_ctx.cstr_type; return self.ast_ctx.cstr_type
+
+            if k == ast::ExprKind::SIZEOF:
+                val st = self.resolveType(ex.tref)
+                ex.int_val = st.size
+                ex.ty      = self.ast_ctx.i64_type
+                return self.ast_ctx.i64_type
+
+            if k == ast::ExprKind::ENUM_VAL:
+                if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
+                    if ex.has_parens:
+                        ex.kind      = ast::ExprKind::CALL
+                        ex.mod_alias = ex.str_ptr
+                        ex.str_ptr   = ex.var_name
+                        ex.int_val   = ex.str_len
+                        return self.checkExpr(ex)
+                    else:
+                        ex.kind      = ast::ExprKind::IDENT
+                        ex.mod_alias = ex.str_ptr
+                        ex.str_ptr   = ex.var_name
+                        return self.checkExpr(ex)
+                val obj_sd = self.findStructQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if obj_sd != null && obj_sd.is_object:
+                    val md = TypeChecker::findMethodInObj(obj_sd, ex.var_name)
+                    if md == null:
+                        return self.failExpr(ex, "undefined method on object")
+                    if !md.is_pub && self.current_obj != md.owner_obj:
+                        return self.failExpr(ex, "method is private to object")
+                    if !ex.has_parens:
+                        val fty = self.fnDeclType(md)
+                        ex.kind     = ast::ExprKind::IDENT
+                        ex.sym_kind = ast::SymKind::FN
+                        ex.sym_ptr  = md cast *u8
+                        ex.ty       = fty
+                        return fty
+                    if ex.str_len != md.param_count:
+                        return self.failExpr(ex, "wrong number of arguments in object method call")
+                    var arg = ex.lhs
+                    var prev_arg: *ast::Expr = null
+                    var pd = md.params
+                    while arg != null:
+                        val at = self.checkExpr(arg)
+                        if !self.canCoerce(pd.ty, at):
+                            self.reportError(arg.file_path, arg.line, "argument type mismatch in function call")
+                        val nxt = arg.next
+                        val coerced = self.coerceExpr(arg, pd.ty)
+                        coerced.next = nxt
+                        if prev_arg == null:
+                            ex.lhs = coerced
+                        else:
+                            prev_arg.next = coerced
+                        prev_arg = coerced
+                        arg = nxt
+                        pd  = pd.next
+                    ex.kind     = ast::ExprKind::CALL
+                    ex.sym_kind = ast::SymKind::FN
+                    ex.sym_ptr  = md cast *u8
+                    ex.int_val  = ex.str_len
+                    ex.ty       = md.ret_ty
+                    if !ast::isScalarType(md.ret_ty) && md.ret_ty.kind != ast::TypeKind::VOID:
+                        ex.tmp_disp = self.allocLocalSlot(md.ret_ty)
+                    return md.ret_ty
+                val ed = self.findEnumQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if ed == null:
+                    return self.failExpr(ex, "undefined enum")
+                var ev = ed.variants
+                while ev != null:
+                    if str::equals(ev.name, ex.var_name):
+                        if ex.str_len != ev.field_count:
+                            return self.failExpr(ex, "wrong number of payload arguments for enum variant")
+                        var arg = ex.lhs
+                        var ef = ev.fields
+                        while arg != null:
+                            val at = self.checkExpr(arg)
+                            if !self.canCoerce(ef.ty, at):
+                                self.reportError(arg.file_path, arg.line, "enum variant payload type mismatch")
+                            arg = arg.next
+                            ef  = ef.next
+                        ex.int_val  = ev.int_val
+                        ex.enum_var = ev
+                        ex.ty       = ed.ty
+                        if ed.is_adt:
+                            ex.tmp_disp = self.allocLocalSlot(ed.ty)
+                        return ed.ty
+                    ev = ev.next
+                return self.failExpr(ex, "undefined enum variant")
+
+            if k == ast::ExprKind::STRUCT_LIT:
+                val sd = self.findStructQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if sd == null:
+                    return self.failExpr(ex, "undefined struct in struct literal")
+                var nf = 0
+                var fc = sd.fields
+                while fc != null:
+                    nf += 1
+                    fc = fc.next
+                val seen = self.allocator.allocate(nf > 0 ? nf : 1)
+                var fi = ex.field_inits
+                while fi != null:
+                    var idx = 0
+                    var fd = sd.fields
+                    var matched: *ast::FieldDecl = null
+                    while fd != null:
+                        if str::equals(fd.name, fi.name):
+                            matched = fd
+                            break
+                        idx += 1
+                        fd = fd.next
+                    if matched == null:
+                        self.reportError(fi.file_path, fi.line, "unknown field in struct literal")
+                        fi = fi.next
+                        continue
+                    if seen[idx] != 0:
+                        self.reportError(fi.file_path, fi.line, "duplicate field in struct literal")
+                    seen[idx] = 1
+                    val ft = self.checkExpr(fi.expr)
+                    if !self.canCoerce(matched.ty, ft):
+                        self.reportError(fi.file_path, fi.line, "field initializer type mismatch in struct literal")
+                    if sd.is_object && !matched.is_pub && self.current_obj != matched.owner_obj:
+                        self.reportError(fi.file_path, fi.line, "cannot initialize private field of object outside its methods")
+                    fi.expr         = self.coerceExpr(fi.expr, matched.ty)
+                    fi.field_offset = matched.offset
+                    fi.field_ty     = matched.ty
+                    fi = fi.next
+                for ci in 0..nf:
+                    if seen[ci] == 0:
+                        self.reportError(fl, ln, "missing field in struct literal")
+                ex.ty       = sd.ty
+                ex.tmp_disp = self.allocLocalSlot(sd.ty)
+                return sd.ty
+
+            if k == ast::ExprKind::IDENT:
+                val name = ex.str_ptr
+                if ex.mod_alias == null:
+                    val loc = self.scopeFind(name)
+                    if loc != null:
+                        ex.sym_kind = ast::SymKind::VAR
+                        ex.sym_ptr  = loc cast *u8
+                        ex.ty       = loc.ty
+                        return loc.ty
+                val gd = self.findGlobalQ(ex.mod_alias, name, fl, ln)
+                if gd != null:
+                    ex.sym_kind = ast::SymKind::VAR
+                    ex.sym_ptr  = gd.var_sym cast *u8
+                    ex.ty       = gd.ty
+                    return gd.ty
+                val cd = self.findConstQ(ex.mod_alias, name, fl, ln)
+                if cd != null:
+                    ex.sym_kind = ast::SymKind::CONST
+                    ex.sym_ptr  = cd cast *u8
+                    ex.int_val  = cd.int_val
+                    ex.ty       = cd.ty
+                    return cd.ty
+                val fnd = self.findFnQ(ex.mod_alias, name, fl, ln)
+                if fnd != null:
+                    val fty = self.fnDeclType(fnd)
+                    ex.sym_kind = ast::SymKind::FN
+                    ex.sym_ptr  = fnd cast *u8
+                    ex.ty       = fty
+                    return fty
+                return self.failExpr(ex, "undefined identifier")
+
+            if k == ast::ExprKind::UNARY:
+                val uop = ex.op
+                val sub = ex.lhs
+                val subt = self.checkExpr(sub)
+                if subt.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if uop == lex::TokenKind::MINUS || uop == lex::TokenKind::TILDE:
+                    if !ast::isIntType(subt):
+                        return self.failExpr(ex, "unary '-' or '~' requires integer operand")
+                    ex.ty = subt
+                    return subt
+                if uop == lex::TokenKind::BANG:
+                    if subt.kind != ast::TypeKind::BOOL:
+                        return self.failExpr(ex, "logical '!' requires bool operand")
+                    ex.ty = self.ast_ctx.bool_type
+                    return self.ast_ctx.bool_type
+                if uop == lex::TokenKind::STAR:
+                    if subt.kind != ast::TypeKind::PTR:
+                        return self.failExpr(ex, "cannot dereference non-pointer type")
+                    ex.ty = subt.elem
+                    return subt.elem
+                if uop == lex::TokenKind::AMP:
+                    if !TypeChecker::isLvalue(sub):
+                        return self.failExpr(ex, "cannot take address of non-lvalue expression")
+                    if sub.kind == ast::ExprKind::IDENT && sub.sym_kind == ast::SymKind::VAR:
+                        val vs = sub.sym_ptr cast *ast::VarSym
+                        vs.is_addr_taken = true
+                    val pt = self.ast_ctx.ptrType(self.materializeType(subt))
+                    ex.ty = pt
+                    return pt
+
+            if k == ast::ExprKind::CAST:
+                val from_t = self.checkExpr(ex.lhs)
+                val to_t = self.resolveType(ex.tref)
+                if from_t.kind == ast::TypeKind::ERROR || to_t.kind == ast::TypeKind::ERROR:
+                    ex.ty = to_t
+                    return to_t
+                if from_t.kind == ast::TypeKind::ARRAY && to_t.kind == ast::TypeKind::PTR:
+                    ex.ty = to_t
+                    return to_t
+                if !ast::isScalarType(from_t) || !ast::isScalarType(to_t):
+                    return self.failExpr(ex, "invalid 'cast' between non-scalar types")
+                ex.ty = to_t
+                return to_t
+
+            if k == ast::ExprKind::INDEX:
+                val bt = self.checkExpr(ex.lhs)
+                val it = self.checkExpr(ex.rhs)
+                if bt.kind == ast::TypeKind::ERROR || it.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if !ast::isIntType(it):
+                    return self.failExpr(ex, "index must be an integer")
+                if bt.kind != ast::TypeKind::PTR && bt.kind != ast::TypeKind::ARRAY:
+                    return self.failExpr(ex, "cannot index non-pointer / non-array type")
+                ex.ty = bt.elem
+                return bt.elem
+
+            if k == ast::ExprKind::FIELD:
+                val ot = self.checkExpr(ex.lhs)
+                if ot.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                var st_ty = ot
+                var auto_deref = false
+                if ot.kind == ast::TypeKind::PTR && ot.elem.kind == ast::TypeKind::STRUCT:
+                    st_ty = ot.elem
+                    auto_deref = true
+                if st_ty.kind != ast::TypeKind::STRUCT:
+                    return self.failExpr(ex, "field access requires struct or *struct")
+                val sd = st_ty.decl cast *ast::StructDecl
+                val fd = TypeChecker::findField(sd, ex.str_ptr)
+                if fd == null:
+                    return self.failExpr(ex, "struct has no such field")
+                if sd.is_object && !fd.is_pub && self.current_obj != fd.owner_obj:
+                    self.reportError(fl, ln, "field is private to object")
+                ex.int_val    = fd.offset
+                ex.auto_deref = auto_deref
+                ex.ty         = fd.ty
+                return fd.ty
+
+            if k == ast::ExprKind::BINARY:
+                val bop = ex.op
+                val lt = self.checkExpr(ex.lhs)
+                val rt = self.checkExpr(ex.rhs)
+                if lt.kind == ast::TypeKind::ERROR || rt.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+
+                if bop == lex::TokenKind::AND || bop == lex::TokenKind::OR:
+                    if lt.kind != ast::TypeKind::BOOL || rt.kind != ast::TypeKind::BOOL:
+                        return self.failExpr(ex, "'&&' and '||' require bool operands")
+                    ex.ty = self.ast_ctx.bool_type
+                    return self.ast_ctx.bool_type
+
+                if bop == lex::TokenKind::EQ || bop == lex::TokenKind::NE:
+                    val ut = self.unifyTypes(lt, rt)
+                    if ut == null || !ast::isScalarType(ut):
+                        return self.failExpr(ex, "incompatible types for '==' or '!='")
+                    ex.ty = self.ast_ctx.bool_type
+                    return self.ast_ctx.bool_type
+
+                if bop == lex::TokenKind::LT || bop == lex::TokenKind::LE || bop == lex::TokenKind::GT || bop == lex::TokenKind::GE:
+                    val ut = self.unifyTypes(lt, rt)
+                    if ut == null || (!ast::isIntType(ut) && ut.kind != ast::TypeKind::PTR):
+                        return self.failExpr(ex, "comparison requires matching integer or pointer types")
+                    ex.cmp_ty = self.materializeType(ut)
+                    ex.ty     = self.ast_ctx.bool_type
+                    return self.ast_ctx.bool_type
+
+                val ut = self.unifyTypes(lt, rt)
+                if ut == null || !ast::isIntType(ut):
+                    return self.failExpr(ex, "arithmetic/bitwise operator requires matching integer types")
+                ex.ty = ut
+                return ut
+
+            if k == ast::ExprKind::CALL:
+                val cname = ex.str_ptr
+
+                if ex.mod_alias == null:
+                    val lvar = self.scopeFind(cname)
+                    if lvar != null:
+                        val callee = self.ast_ctx.newExpr(ast::ExprKind::IDENT, fl, ln)
+                        callee.str_ptr  = cname
+                        callee.sym_kind = ast::SymKind::VAR
+                        callee.sym_ptr  = lvar cast *u8
+                        callee.ty       = lvar.ty
+                        ex.kind  = ast::ExprKind::CALL_INDIRECT
+                        ex.extra = callee
+                        return self.checkExpr(ex)
+                val gvar = self.findGlobalQ(ex.mod_alias, cname, fl, ln)
+                if gvar != null && gvar.ty.kind == ast::TypeKind::FN_PTR:
+                    val callee = self.ast_ctx.newExpr(ast::ExprKind::IDENT, fl, ln)
+                    callee.mod_alias = ex.mod_alias
+                    callee.str_ptr   = cname
+                    callee.sym_kind  = ast::SymKind::VAR
+                    callee.sym_ptr   = gvar.var_sym cast *u8
+                    callee.ty        = gvar.ty
+                    ex.kind  = ast::ExprKind::CALL_INDIRECT
+                    ex.extra = callee
+                    return self.checkExpr(ex)
+
+                var params: *ast::ParamDecl = null
+                var pcount = 0
+                var rty = self.ast_ctx.void_type
+
+                val fnd = self.findFnQ(ex.mod_alias, cname, fl, ln)
+                if fnd != null:
+                    ex.sym_kind = ast::SymKind::FN
+                    ex.sym_ptr  = fnd cast *u8
+                    params = fnd.params
+                    pcount = fnd.param_count
+                    rty    = fnd.ret_ty
+                else:
+                    val xd = self.findExternQ(ex.mod_alias, cname, fl, ln)
+                    if xd == null:
+                        if ex.mod_alias == null:
+                            self.reportError(fl, ln, "call to undefined function")
+                        else:
+                            val tm = TypeChecker::findImportedMod(self.current_mod, ex.mod_alias)
+                            if tm != null && TypeChecker::findFnIn(tm, cname) == null && TypeChecker::findExternIn(tm, cname) == null:
+                                self.reportError(fl, ln, "call to undefined function")
+                        ex.ty = self.ast_ctx.error_type
+                        return self.ast_ctx.error_type
+                    ex.sym_kind = ast::SymKind::EXTERN
+                    ex.sym_ptr  = xd cast *u8
+                    params = xd.params
+                    pcount = xd.param_count
+                    rty    = xd.ret_ty
+
+                if ex.int_val != pcount:
+                    return self.failExpr(ex, "wrong number of arguments in function call")
+
+                var arg = ex.lhs
+                var prev_arg: *ast::Expr = null
+                var pd = params
+                while arg != null:
+                    val at = self.checkExpr(arg)
+                    if !self.canCoerce(pd.ty, at):
+                        self.reportError(arg.file_path, arg.line, "argument type mismatch in function call")
+                    val nxt = arg.next
+                    val coerced = self.coerceExpr(arg, pd.ty)
+                    coerced.next = nxt
+                    if prev_arg == null:
+                        ex.lhs = coerced
+                    else:
+                        prev_arg.next = coerced
+                    prev_arg = coerced
+                    arg = nxt
+                    pd  = pd.next
+                ex.ty = rty
+                if !ast::isScalarType(rty) && rty.kind != ast::TypeKind::VOID:
+                    if ex.sym_kind == ast::SymKind::EXTERN:
+                        self.reportError(fl, ln, "extern functions cannot return aggregate types by value")
+                    ex.tmp_disp = self.allocLocalSlot(rty)
+                return rty
+
+            if k == ast::ExprKind::CALL_INDIRECT:
+                val cty = self.checkExpr(ex.extra)
+                if cty.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if cty.kind != ast::TypeKind::FN_PTR:
+                    return self.failExpr(ex, "cannot call value of non-function type")
+                if ex.int_val != cty.fn_param_count:
+                    return self.failExpr(ex, "wrong number of arguments in indirect function call")
+                var arg = ex.lhs
+                var prev_arg: *ast::Expr = null
+                var pt = cty.fn_params
+                while arg != null:
+                    val at = self.checkExpr(arg)
+                    if !self.canCoerce(pt.ty, at):
+                        self.reportError(arg.file_path, arg.line, "argument type mismatch in function call")
+                    val nxt = arg.next
+                    val coerced = self.coerceExpr(arg, pt.ty)
+                    coerced.next = nxt
+                    if prev_arg == null:
+                        ex.lhs = coerced
+                    else:
+                        prev_arg.next = coerced
+                    prev_arg = coerced
+                    arg = nxt
+                    pt  = pt.next
+                val rty = cty.fn_ret
+                ex.ty = rty
+                if !ast::isScalarType(rty) && rty.kind != ast::TypeKind::VOID:
+                    ex.tmp_disp = self.allocLocalSlot(rty)
+                return rty
+
+            if k == ast::ExprKind::METHOD_CALL:
+                val rty = self.checkExpr(ex.extra)
+                if rty.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+
+                if rty.kind == ast::TypeKind::INTERFACE || (rty.kind == ast::TypeKind::PTR && rty.elem.kind == ast::TypeKind::INTERFACE):
+                    val idecl = (rty.kind == ast::TypeKind::INTERFACE ? rty.decl : rty.elem.decl) cast *ast::InterfaceDecl
+                    val im = TypeChecker::findIfaceMethod(idecl, ex.str_ptr)
+                    if im == null:
+                        return self.failExpr(ex, "undefined method on interface")
+                    if ex.int_val != im.param_count:
+                        return self.failExpr(ex, "wrong number of arguments in interface method call")
+                    var arg = ex.lhs
+                    var prev_arg: *ast::Expr = null
+                    var pd = im.params
+                    while arg != null:
+                        val at = self.checkExpr(arg)
+                        if !self.canCoerce(pd.ty, at):
+                            self.reportError(arg.file_path, arg.line, "argument type mismatch in function call")
+                        val nxt = arg.next
+                        val coerced = self.coerceExpr(arg, pd.ty)
+                        coerced.next = nxt
+                        if prev_arg == null:
+                            ex.lhs = coerced
+                        else:
+                            prev_arg.next = coerced
+                        prev_arg = coerced
+                        arg = nxt
+                        pd  = pd.next
+                    ex.kind       = ast::ExprKind::IFACE_CALL
+                    ex.sym_ptr    = im cast *u8
+                    ex.auto_deref = rty.kind == ast::TypeKind::PTR
+                    ex.ty         = im.ret_ty
+                    if !ast::isScalarType(im.ret_ty) && im.ret_ty.kind != ast::TypeKind::VOID:
+                        ex.tmp_disp = self.allocLocalSlot(im.ret_ty)
+                    return im.ret_ty
+
+                var is_ptr = false
+                var sd: *ast::StructDecl = null
+                if rty.kind == ast::TypeKind::STRUCT:
+                    sd = rty.decl cast *ast::StructDecl
+                elif rty.kind == ast::TypeKind::PTR && rty.elem.kind == ast::TypeKind::STRUCT:
+                    is_ptr = true
+                    sd = rty.elem.decl cast *ast::StructDecl
+                else:
+                    return self.failExpr(ex, "method call requires object, struct, or interface receiver")
+
+                val md = TypeChecker::findMethodInObj(sd, ex.str_ptr)
+                if md == null:
+                    val fex = self.ast_ctx.newExpr(ast::ExprKind::FIELD, fl, ln)
+                    fex.lhs     = ex.extra
+                    fex.str_ptr = ex.str_ptr
+                    ex.kind  = ast::ExprKind::CALL_INDIRECT
+                    ex.extra = fex
+                    return self.checkExpr(ex)
+
+                if !md.has_self:
+                    return self.failExpr(ex, "static method must be called with '::', not '.'")
+                if !md.is_pub && self.current_obj != md.owner_obj:
+                    self.reportError(fl, ln, "method is private to object")
+                if md.self_is_mut:
+                    if !is_ptr:
+                        self.checkAssignable(ex.extra)
+                    elif self.isImmutableSelfExpr(ex.extra):
+                        self.reportError(fl, ln, "cannot call mutating 'var self' method through immutable 'self'")
+                if ex.int_val + 1 != md.param_count:
+                    return self.failExpr(ex, "wrong number of arguments in method call")
+
+                var arg = ex.lhs
+                var prev_arg: *ast::Expr = null
+                var pd = md.params.next
+                while arg != null:
+                    val at = self.checkExpr(arg)
+                    if !self.canCoerce(pd.ty, at):
+                        self.reportError(arg.file_path, arg.line, "argument type mismatch in function call")
+                    val nxt = arg.next
+                    val coerced = self.coerceExpr(arg, pd.ty)
+                    coerced.next = nxt
+                    if prev_arg == null:
+                        ex.lhs = coerced
+                    else:
+                        prev_arg.next = coerced
+                    prev_arg = coerced
+                    arg = nxt
+                    pd  = pd.next
+
+                var self_arg = ex.extra
+                if !is_ptr:
+                    if ex.extra.kind == ast::ExprKind::IDENT && ex.extra.sym_kind == ast::SymKind::VAR:
+                        val vs = ex.extra.sym_ptr cast *ast::VarSym
+                        vs.is_addr_taken = true
+                    val addr_ex = self.ast_ctx.newExpr(ast::ExprKind::UNARY, fl, ln)
+                    addr_ex.op  = lex::TokenKind::AMP
+                    addr_ex.lhs = ex.extra
+                    addr_ex.ty  = self.ast_ctx.ptrType(sd.ty)
+                    self_arg = addr_ex
+                self_arg.next = ex.lhs
+                ex.lhs        = self_arg
+                ex.kind       = ast::ExprKind::CALL
+                ex.sym_kind   = ast::SymKind::FN
+                ex.sym_ptr    = md cast *u8
+                ex.int_val    = ex.int_val + 1
+                ex.ty         = md.ret_ty
+                if !ast::isScalarType(md.ret_ty) && md.ret_ty.kind != ast::TypeKind::VOID:
+                    ex.tmp_disp = self.allocLocalSlot(md.ret_ty)
+                return md.ret_ty
+
+            if k == ast::ExprKind::TRY_ESCAPE:
+                if self.current_fn.ret_ty.kind != ast::TypeKind::RESULT:
+                    return self.failExpr(ex, "'? escape' can only be used in a function returning an error type 'T ! E'")
+                val outer_err = self.current_fn.ret_ty.err_ty
+                val lt = self.checkExpr(ex.lhs)
+                if lt.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if lt.kind != ast::TypeKind::RESULT:
+                    return self.failExpr(ex, "'? escape' requires a 'T ! E' result expression")
+                if ex.rhs == null:
+                    if !self.canCoerce(outer_err, lt.err_ty):
+                        self.reportError(fl, ln, "'? escape' error type does not match enclosing function error type")
+                    elif outer_err.kind == ast::TypeKind::INTERFACE && lt.err_ty.kind == ast::TypeKind::PTR && lt.err_ty.elem.kind == ast::TypeKind::STRUCT:
+                        val sd = lt.err_ty.elem.decl cast *ast::StructDecl
+                        val id = outer_err.decl cast *ast::InterfaceDecl
+                        ex.sym_ptr = self.ast_ctx.findVTable(sd, id) cast *u8
+                else:
+                    val bind_var = ex.var_name != null && !str::equals(ex.var_name, "_")
+                    if bind_var:
+                        self.scopePush()
+                        val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                        vs.name      = ex.var_name
+                        vs.is_mut    = false
+                        vs.ty        = lt.err_ty
+                        vs.rbp_disp  = self.allocLocalSlot(lt.err_ty)
+                        vs.is_global = false
+                        ex.sym_ptr = vs cast *u8
+                        self.scopeAdd(vs)
+                    val rt = self.checkExpr(ex.rhs)
+                    if bind_var:
+                        self.scopePop()
+                    if !self.canCoerce(outer_err, rt):
+                        self.reportError(ex.rhs.file_path, ex.rhs.line, "escape error type mismatch")
+                    ex.rhs = self.coerceExpr(ex.rhs, outer_err)
+                ex.ty = lt.ok_ty
+                if !ast::isScalarType(lt.ok_ty) && lt.ok_ty.kind != ast::TypeKind::VOID:
+                    ex.tmp_disp = self.allocLocalSlot(lt.ok_ty)
+                return lt.ok_ty
+
+            if k == ast::ExprKind::CATCH:
+                val lt = self.checkExpr(ex.lhs)
+                if lt.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if lt.kind != ast::TypeKind::RESULT:
+                    return self.failExpr(ex, "'catch' requires a 'T ! E' result expression")
+                self.scopePush()
+                if ex.var_name != null && !str::equals(ex.var_name, "_"):
+                    val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                    vs.name      = ex.var_name
+                    vs.is_mut    = false
+                    vs.ty        = lt.err_ty
+                    vs.rbp_disp  = self.allocLocalSlot(lt.err_ty)
+                    vs.is_global = false
+                    ex.sym_ptr = vs cast *u8
+                    self.scopeAdd(vs)
+                val bt = self.checkExpr(ex.rhs)
+                self.scopePop()
+                if ast::exprAlwaysExits(ex.rhs):
+                    ex.ty = lt.ok_ty
+                elif lt.ok_ty.kind == ast::TypeKind::VOID:
+                    if bt.kind == ast::TypeKind::RESULT:
+                        self.reportError(ex.rhs.file_path, ex.rhs.line, "unhandled error result of type 'T ! E'")
+                    ex.ty = self.ast_ctx.void_type
+                else:
+                    if !self.canCoerce(lt.ok_ty, bt):
+                        self.reportError(ex.rhs.file_path, ex.rhs.line, "'catch' fallback value type does not match ok type")
+                    ex.rhs = self.coerceExpr(ex.rhs, lt.ok_ty)
+                    ex.ty  = lt.ok_ty
+                if !ast::isScalarType(ex.ty) && ex.ty.kind != ast::TypeKind::VOID:
+                    ex.tmp_disp = self.allocLocalSlot(ex.ty)
+                return ex.ty
+
+            if k == ast::ExprKind::BLOCK:
+                self.scopePush()
+                var st = ex.stmts
+                while st != null:
+                    self.checkStmt(st)
+                    st = st.next
+                val bty = ex.rhs != null ? self.checkExpr(ex.rhs) : self.ast_ctx.void_type
+                self.scopePop()
+                ex.ty = bty
+                return bty
+
+            if k == ast::ExprKind::IF:
+                val ct = self.checkExpr(ex.lhs)
+                if ct.kind != ast::TypeKind::BOOL && ct.kind != ast::TypeKind::ERROR:
+                    self.reportError(fl, ln, "if condition must have type bool")
+                val tt = self.checkExpr(ex.rhs)
+                if ex.extra == null:
+                    if tt.kind == ast::TypeKind::RESULT && !ast::exprAlwaysExits(ex.rhs):
+                        self.reportError(ex.rhs.file_path, ex.rhs.line, "unhandled error result of type 'T ! E'")
+                    ex.ty = self.ast_ctx.void_type
+                    return self.ast_ctx.void_type
+                val et = self.checkExpr(ex.extra)
+                val then_exits = ast::exprAlwaysExits(ex.rhs)
+                val else_exits = ast::exprAlwaysExits(ex.extra)
+                var res = self.ast_ctx.void_type
+                if then_exits && else_exits:
+                    res = self.ast_ctx.void_type
+                elif then_exits:
+                    res = et
+                elif else_exits:
+                    res = tt
+                else:
+                    val ut = self.unifyTypes(tt, et)
+                    if ut == null && (tt.kind == ast::TypeKind::RESULT || et.kind == ast::TypeKind::RESULT):
+                        self.reportError(fl, ln, "unhandled error result of type 'T ! E'")
+                    res = ut == null ? self.ast_ctx.void_type : ut
+                    if res.kind != ast::TypeKind::VOID:
+                        ex.rhs   = self.coerceExpr(ex.rhs, res)
+                        ex.extra = self.coerceExpr(ex.extra, res)
+                ex.ty = res
+                if !ast::isScalarType(res) && res.kind != ast::TypeKind::VOID:
+                    ex.tmp_disp = self.allocLocalSlot(res)
+                return res
+
+            if k == ast::ExprKind::MATCH:
+                val raw_st = self.checkExpr(ex.lhs)
+                if raw_st.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if raw_st.kind == ast::TypeKind::VOID:
+                    return self.failExpr(ex, "cannot match on void expression")
+                val st = self.materializeType(raw_st)
+                ex.int_val = self.allocLocalSlot(st)
+
+                if ex.arms == null:
+                    return self.failExpr(ex, "match expression must have at least one arm")
+
+                var has_catchall = false
+                var cov_true = false
+                var cov_false = false
+                var covered: *u8 = null
+                var ed_scrut: *ast::EnumDecl = null
+                if st.kind == ast::TypeKind::ENUM:
+                    ed_scrut = st.decl cast *ast::EnumDecl
+                    val vc = ed_scrut.variant_count > 0 ? ed_scrut.variant_count : 1
+                    covered = self.allocator.allocate(vc)
+
+                var cov_ok = false
+                var cov_err = false
+                var ok_t = false
+                var ok_f = false
+                var err_t = false
+                var err_f = false
+                var ok_cov: *u8 = null
+                var err_cov: *u8 = null
+                var ok_ed: *ast::EnumDecl = null
+                var err_ed: *ast::EnumDecl = null
+                if st.kind == ast::TypeKind::RESULT:
+                    if st.ok_ty.kind == ast::TypeKind::ENUM:
+                        ok_ed = st.ok_ty.decl cast *ast::EnumDecl
+                        ok_cov = self.allocator.allocate(ok_ed.variant_count > 0 ? ok_ed.variant_count : 1)
+                    if st.err_ty.kind == ast::TypeKind::ENUM:
+                        err_ed = st.err_ty.decl cast *ast::EnumDecl
+                        err_cov = self.allocator.allocate(err_ed.variant_count > 0 ? err_ed.variant_count : 1)
+
+                var res_ty: *ast::Type = null
+                var arm = ex.arms
+                while arm != null:
+                    self.scopePush()
+                    val pk = arm.pat_kind
+                    val no_guard = arm.guard == null
+                    if pk == ast::PatKind::RESULT_OK:
+                        if st.kind != ast::TypeKind::RESULT:
+                            self.reportError(arm.file_path, arm.line, "'ok(...)' pattern requires 'T ! E' result match value")
+                        elif st.ok_ty.kind == ast::TypeKind::VOID:
+                            if arm.inner_pat != null:
+                                self.reportError(arm.file_path, arm.line, "'ok()' pattern for 'void ! E' takes no payload")
+                            if no_guard:
+                                cov_ok = true
+                        else:
+                            if arm.inner_pat == null:
+                                self.reportError(arm.file_path, arm.line, "'ok(...)' pattern requires a sub-pattern for non-void value")
+                            else:
+                                val irref = self.checkSubPattern(arm.inner_pat, st.ok_ty, no_guard ? &ok_t : null, no_guard ? &ok_f : null, no_guard ? ok_cov : null)
+                                if no_guard && irref:
+                                    cov_ok = true
+                    elif pk == ast::PatKind::RESULT_ERR:
+                        if st.kind != ast::TypeKind::RESULT:
+                            self.reportError(arm.file_path, arm.line, "'err(...)' pattern requires 'T ! E' result match value")
+                        elif arm.inner_pat == null:
+                            self.reportError(arm.file_path, arm.line, "'err(...)' pattern requires an error sub-pattern")
+                        else:
+                            val irref = self.checkSubPattern(arm.inner_pat, st.err_ty, no_guard ? &err_t : null, no_guard ? &err_f : null, no_guard ? err_cov : null)
+                            if no_guard && irref:
+                                cov_err = true
+                    else:
+                        val irref = self.checkSubPattern(arm, st, no_guard ? &cov_true : null, no_guard ? &cov_false : null, no_guard ? covered : null)
+                        if no_guard && irref:
+                            has_catchall = true
+
+                    if arm.guard != null:
+                        val gt = self.checkExpr(arm.guard)
+                        if gt.kind != ast::TypeKind::BOOL && gt.kind != ast::TypeKind::ERROR:
+                            self.reportError(arm.guard.file_path, arm.guard.line, "match guard must have type bool")
+
+                    val arm_ty = self.checkExpr(arm.body)
+                    self.scopePop()
+
+                    if !ast::exprAlwaysExits(arm.body):
+                        if res_ty == null:
+                            res_ty = arm_ty
+                        elif res_ty.kind == ast::TypeKind::VOID && arm_ty.kind == ast::TypeKind::VOID:
+                            res_ty = self.ast_ctx.void_type
+                        else:
+                            val ut_m = self.unifyTypes(res_ty, arm_ty)
+                            if ut_m == null:
+                                self.reportError(arm.file_path, arm.line, "match arm type mismatch")
+                            else:
+                                res_ty = ut_m
+                    arm = arm.next
+
+                if res_ty == null:
+                    res_ty = self.ast_ctx.void_type
+
+                if !has_catchall:
+                    if st.kind == ast::TypeKind::RESULT:
+                        var ok_all = cov_ok
+                        if !ok_all && st.ok_ty.kind == ast::TypeKind::BOOL && ok_t && ok_f:
+                            ok_all = true
+                        if !ok_all && ok_ed != null:
+                            ok_all = true
+                            for vi in 0..ok_ed.variant_count:
+                                if ok_cov[vi] == 0:
+                                    ok_all = false
+                        if !ok_all:
+                            self.reportError(fl, ln, "non-exhaustive match: missing 'ok(...)' arm")
+                        var err_all = cov_err
+                        if !err_all && st.err_ty.kind == ast::TypeKind::BOOL && err_t && err_f:
+                            err_all = true
+                        if !err_all && err_ed != null:
+                            err_all = true
+                            for vi in 0..err_ed.variant_count:
+                                if err_cov[vi] == 0:
+                                    err_all = false
+                        if !err_all:
+                            self.reportError(fl, ln, "non-exhaustive match: missing 'err(...)' arm")
+                    elif st.kind == ast::TypeKind::ENUM:
+                        for vi in 0..ed_scrut.variant_count:
+                            if covered[vi] == 0:
+                                self.reportError(fl, ln, "non-exhaustive match: missing enum variant")
+                                break
+                    elif st.kind == ast::TypeKind::BOOL:
+                        if !cov_true || !cov_false:
+                            self.reportError(fl, ln, "non-exhaustive match on bool")
+                    else:
+                        self.reportError(fl, ln, "non-exhaustive match: add a wildcard '_' arm")
+
+                if res_ty.kind == ast::TypeKind::INTERFACE:
+                    var arm2 = ex.arms
+                    while arm2 != null:
+                        if !ast::exprAlwaysExits(arm2.body):
+                            arm2.body = self.coerceExpr(arm2.body, res_ty)
+                        arm2 = arm2.next
+
+                ex.ty = res_ty
+                if !ast::isScalarType(res_ty) && res_ty.kind != ast::TypeKind::VOID:
+                    ex.tmp_disp = self.allocLocalSlot(res_ty)
+                return res_ty
+
+            return self.failExpr(ex, "internal sema error: unknown expr kind")
+
+        // === Statement type checking ===
+
+        func checkStmt(var self, st: *ast::Stmt):
+            val k = st.kind
+            val fl = st.file_path
+            val ln = st.line
+
+            if k == ast::StmtKind::LET:
+                var ann_ty: *ast::Type = null
+                if st.tref != null:
+                    ann_ty = self.resolveType(st.tref)
+                    if ann_ty.kind == ast::TypeKind::VOID:
+                        self.reportError(fl, ln, "variable cannot have type void")
+                        ann_ty = self.ast_ctx.error_type
+                var vty = ann_ty
+                if st.expr != null:
+                    val ity = self.checkExpr(st.expr)
+                    if ity.kind == ast::TypeKind::VOID:
+                        self.reportError(fl, ln, "cannot initialize variable with void expression")
+                        vty = self.ast_ctx.error_type
+                    elif ann_ty != null:
+                        if !self.canCoerce(ann_ty, ity):
+                            self.reportError(fl, ln, "initializer type does not match variable type annotation")
+                        st.expr = self.coerceExpr(st.expr, ann_ty)
+                        vty = ann_ty
+                    else:
+                        vty = self.materializeType(ity)
+                if vty == null:
+                    vty = self.ast_ctx.error_type
+                val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                vs.name      = st.name
+                vs.is_mut    = st.is_mut
+                vs.ty        = vty
+                vs.rbp_disp  = self.allocLocalSlot(vty)
+                vs.is_global = false
+                st.var_sym = vs
+                self.scopeAdd(vs)
+                return
+
+            if k == ast::StmtKind::ASSIGN:
+                val lt = self.checkExpr(st.lhs)
+                self.checkAssignable(st.lhs)
+                val rt = self.checkExpr(st.expr)
+                if lt.kind == ast::TypeKind::ERROR || rt.kind == ast::TypeKind::ERROR:
+                    return
+                if st.op != lex::TokenKind::ASSIGN:
+                    if !ast::isIntType(lt):
+                        self.reportError(fl, ln, "compound assignment requires integer target")
+                        return
+                if !self.canCoerce(lt, rt):
+                    self.reportError(fl, ln, "type mismatch in assignment")
+                    return
+                if st.op == lex::TokenKind::ASSIGN:
+                    st.expr = self.coerceExpr(st.expr, lt)
+                return
+
+            if k == ast::StmtKind::EXPR:
+                val et = self.checkExpr(st.expr)
+                if et.kind == ast::TypeKind::RESULT:
+                    self.reportError(fl, ln, "unhandled error result of type 'T ! E' (use '? escape', 'catch', 'match', or assign to a variable)")
+                return
+
+            if k == ast::StmtKind::WHILE:
+                val ct = self.checkExpr(st.expr)
+                if ct.kind != ast::TypeKind::BOOL && ct.kind != ast::TypeKind::ERROR:
+                    self.reportError(fl, ln, "while condition must have type bool")
+                self.loop_depth += 1
+                val bt = self.checkExpr(st.body)
+                self.loop_depth -= 1
+                if bt.kind == ast::TypeKind::RESULT:
+                    self.reportError(st.body.file_path, st.body.line, "unhandled error result of type 'T ! E'")
+                return
+
+            if k == ast::StmtKind::FOR:
+                val st_ty = self.checkExpr(st.lhs)
+                val en_ty = self.checkExpr(st.expr)
+                val ut = self.unifyTypes(st_ty, en_ty)
+                var iter_ty = self.ast_ctx.i64_type
+                if ut == null || (!ast::isIntType(ut) && ut.kind != ast::TypeKind::ERROR):
+                    self.reportError(fl, ln, "for range bounds must be matching integers")
+                else:
+                    iter_ty = self.materializeType(ut)
+                self.scopePush()
+                val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                vs.name      = st.name
+                vs.is_mut    = false
+                vs.ty        = iter_ty
+                vs.rbp_disp  = self.allocLocalSlot(iter_ty)
+                vs.is_global = false
+                st.var_sym = vs
+                self.scopeAdd(vs)
+                self.loop_depth += 1
+                val bt = self.checkExpr(st.body)
+                self.loop_depth -= 1
+                self.scopePop()
+                if bt.kind == ast::TypeKind::RESULT:
+                    self.reportError(st.body.file_path, st.body.line, "unhandled error result of type 'T ! E'")
+                return
+
+            if k == ast::StmtKind::BREAK:
+                if self.loop_depth <= 0:
+                    self.reportError(fl, ln, "'break' outside loop")
+                return
+
+            if k == ast::StmtKind::CONTINUE:
+                if self.loop_depth <= 0:
+                    self.reportError(fl, ln, "'continue' outside loop")
+                return
+
+            if k == ast::StmtKind::RETURN:
+                val ret_ty = self.current_fn.ret_ty
+                if ret_ty.kind == ast::TypeKind::RESULT:
+                    if st.expr == null:
+                        if ret_ty.ok_ty.kind != ast::TypeKind::VOID:
+                            self.reportError(fl, ln, "non-void function must return a value")
+                        st.wrap_result = true
+                        return
+                    val et = self.checkExpr(st.expr)
+                    if ret_ty.ok_ty.kind == ast::TypeKind::VOID:
+                        if ast::typesEqual(ret_ty, et):
+                            st.wrap_result = false
+                            return
+                        self.reportError(fl, ln, "cannot return a value from 'void ! E' function (use bare 'return')")
+                        return
+                    if self.canCoerce(ret_ty.ok_ty, et):
+                        st.expr        = self.coerceExpr(st.expr, ret_ty.ok_ty)
+                        st.wrap_result = true
+                        return
+                    if ast::typesEqual(ret_ty, et):
+                        st.wrap_result = false
+                        return
+                    self.reportError(fl, ln, "return value type mismatch")
+                    return
+                if st.expr == null:
+                    if ret_ty.kind != ast::TypeKind::VOID && ret_ty.kind != ast::TypeKind::ERROR:
+                        self.reportError(fl, ln, "non-void function must return a value")
+                    return
+                val et = self.checkExpr(st.expr)
+                if !self.canCoerce(ret_ty, et):
+                    self.reportError(fl, ln, "return value type mismatch")
+                    return
+                st.expr = self.coerceExpr(st.expr, ret_ty)
+                return
+
+            if k == ast::StmtKind::ESCAPE:
+                val ret_ty = self.current_fn.ret_ty
+                if ret_ty.kind != ast::TypeKind::RESULT:
+                    self.reportError(fl, ln, "'escape' can only be used in a function returning an error type 'T ! E'")
+                    return
+                val et = self.checkExpr(st.expr)
+                if !self.canCoerce(ret_ty.err_ty, et):
+                    self.reportError(fl, ln, "escape error type mismatch")
+                    return
+                st.expr = self.coerceExpr(st.expr, ret_ty.err_ty)
+                return
+
+        // === Module use validation, vtables, function bodies ===
+
+        func validateModuleUses(var self, m: *ast::Module):
+            var u = m.uses
+            while u != null:
+                val tm = TypeChecker::findImportedMod(m, u.alias)
+                if tm == null:
+                    self.reportError(u.file_path, u.line, "unknown module alias in 'use'")
+                    u = u.next
+                    continue
+                if !str::equals(u.sym_name, "*"):
+                    var found = false
+                    var pub_ok = false
+                    val f = TypeChecker::findFnIn(tm, u.sym_name)
+                    if f != null:
+                        found = true
+                        if f.is_pub:
+                            pub_ok = true
+                    val x = TypeChecker::findExternIn(tm, u.sym_name)
+                    if x != null:
+                        found = true
+                        if x.is_pub:
+                            pub_ok = true
+                    val s = TypeChecker::findStructIn(tm, u.sym_name)
+                    if s != null:
+                        found = true
+                        if s.is_pub:
+                            pub_ok = true
+                    val id = TypeChecker::findIfaceIn(tm, u.sym_name)
+                    if id != null:
+                        found = true
+                        if id.is_pub:
+                            pub_ok = true
+                    val e = TypeChecker::findEnumIn(tm, u.sym_name)
+                    if e != null:
+                        found = true
+                        if e.is_pub:
+                            pub_ok = true
+                    val c = TypeChecker::findConstIn(tm, u.sym_name)
+                    if c != null:
+                        found = true
+                        if c.is_pub:
+                            pub_ok = true
+                    val g = TypeChecker::findGlobalIn(tm, u.sym_name)
+                    if g != null:
+                        found = true
+                        if g.is_pub:
+                            pub_ok = true
+                    if !found:
+                        self.reportError(u.file_path, u.line, "symbol not found in imported module")
+                    elif !pub_ok && tm != m:
+                        self.reportError(u.file_path, u.line, "cannot 'use' private symbol from module")
+                u = u.next
+
+        func registerVTable(var self, sd: *ast::StructDecl, idecl: *ast::InterfaceDecl, fl: *u8, ln: i64):
+            if self.ast_ctx.findVTable(sd, idecl) != null:
+                return
+            val mcnt = idecl.method_count
+            val slots = self.allocator.allocate((mcnt > 0 ? mcnt : 1) * 8) cast **ast::FnDecl
+            var valid = true
+            var im = idecl.methods
+            while im != null:
+                val cm = TypeChecker::findMethodInObj(sd, im.name)
+                if cm == null:
+                    self.reportError(fl, ln, "object does not implement required interface method")
+                    valid = false
+                    im = im.next
+                    continue
+                if !cm.is_pub:
+                    self.reportError(cm.file_path, cm.line, "interface implementation method must be public")
+                    valid = false
+                if !cm.has_self || cm.self_is_mut != im.self_is_mut:
+                    self.reportError(cm.file_path, cm.line, "interface method 'self' mutability mismatch")
+                    valid = false
+                if cm.param_count != im.param_count + 1:
+                    self.reportError(cm.file_path, cm.line, "interface method parameter count mismatch")
+                    valid = false
+                else:
+                    var cp = cm.params.next
+                    var ip = im.params
+                    while ip != null:
+                        if !ast::typesEqual(cp.ty, ip.ty):
+                            self.reportError(cm.file_path, cm.line, "interface method parameter type mismatch")
+                            valid = false
+                        cp = cp.next
+                        ip = ip.next
+                if !ast::typesEqual(cm.ret_ty, im.ret_ty):
+                    self.reportError(cm.file_path, cm.line, "interface method return type mismatch")
+                    valid = false
+                slots[im.slot_index] = cm
+                im = im.next
+            if !valid:
+                return
+            val vt = self.allocator.allocate(sizeof(ast::VTableDecl)) cast *ast::VTableDecl
+            vt.obj          = sd
+            vt.iface        = idecl
+            vt.methods      = slots
+            vt.method_count = mcnt
+            vt.ir_vt_id     = -1
+            vt.next         = null
+            self.ast_ctx.addVTable(vt)
+
+        func checkFunctionBody(var self, fd: *ast::FnDecl):
+            self.current_fn          = fd
+            self.current_obj         = fd.owner_obj
+            self.current_local_bytes = 8
+            self.scope_count         = 0
+            self.scope_depth         = 0
+            self.loop_depth          = 0
+            self.scopePush()
+
+            if !ast::isScalarType(fd.ret_ty) && fd.ret_ty.kind != ast::TypeKind::VOID:
+                fd.has_sret  = true
+                fd.sret_disp = self.allocLocalSlot(self.ast_ctx.cstr_type)
+            else:
+                fd.has_sret = false
+
+            var fp = fd.params
+            while fp != null:
+                val pvs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
+                pvs.name      = fp.name
+                pvs.is_mut    = fp.is_mut
+                pvs.ty        = fp.ty
+                pvs.rbp_disp  = self.allocLocalSlot(fp.ty)
+                pvs.is_global = false
+                fp.var_sym = pvs
+                if !ast::isScalarType(fp.ty):
+                    fp.ptr_disp = self.allocLocalSlot(self.ast_ctx.cstr_type)
+                self.scopeAdd(pvs)
+                fp = fp.next
+
+            val body = fd.body
+            val bty = self.checkExpr(body)
+            if fd.ret_ty.kind == ast::TypeKind::VOID:
+                if body.rhs != null && bty.kind == ast::TypeKind::RESULT:
+                    self.reportError(body.rhs.file_path, body.rhs.line, "unhandled error result of type 'T ! E'")
+            elif fd.is_expr_body:
+                if fd.ret_ty.kind == ast::TypeKind::RESULT:
+                    if !ast::typesEqual(fd.ret_ty, bty):
+                        self.reportError(fd.file_path, fd.line, "single-expression fallible function must evaluate to 'T ! E'")
+                else:
+                    if !self.canCoerce(fd.ret_ty, bty):
+                        self.reportError(fd.file_path, fd.line, "function body tail expression type does not match return type")
+                    body.rhs = self.coerceExpr(body.rhs, fd.ret_ty)
+            else:
+                if !ast::exprAlwaysExits(body):
+                    if fd.ret_ty.kind == ast::TypeKind::RESULT:
+                        self.reportError(fd.file_path, fd.line, "not all control paths return or escape in fallible function")
+                    elif fd.ret_ty.kind != ast::TypeKind::ERROR:
+                        self.reportError(fd.file_path, fd.line, "not all control paths return a value (use 'return')")
+
+            self.scopePop()
+            fd.frame_bytes   = self.current_local_bytes
+            self.current_obj = null

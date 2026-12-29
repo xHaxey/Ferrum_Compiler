@@ -1,0 +1,87 @@
+import std::alloc
+import std::fs
+import std::io
+import std::str
+import compiler::diagnostics as diag
+import compiler::ast
+import compiler::moduleLoader as loader
+import compiler::typeChecker as sema
+import compiler::ir
+import compiler::irLower as lower
+import compiler::irCodec as codec
+import compiler::x64Emitter as x64emit
+import compiler::buildSystem as bs
+
+const COMPILER_ARENA_BYTES: i64 = 134217728
+
+object CompilerDriver:
+    public:
+        func create() -> CompilerDriver:
+            return CompilerDriver {
+                arena: alloc::ArenaAllocator::create(COMPILER_ARENA_BYTES)
+            }
+
+        func destroy(var self):
+            self.arena.destroy()
+
+        func run(var self) -> i64:
+            io::init()
+            var diagnostics = diag::DiagnosticBag::create(&self.arena)
+
+            var build_sys = bs::BuildSystem::create(&self.arena, &diagnostics)
+            if build_sys.tryDispatch():
+                return build_sys.exitCode()
+
+            val options = bs::parseCompilerCli(&self.arena) catch error:
+                error.printToStderr()
+                return 1
+
+            self.compile(&options, &diagnostics) catch error:
+                if diagnostics.hasErrors():
+                    diagnostics.printAll()
+                else:
+                    error.printToStderr()
+                return 1
+
+            return 0
+
+    private:
+        arena: alloc::ArenaAllocator
+
+        func compile(var self, options: *bs::CliOptions, diagnostics: *diag::DiagnosticBag) -> void ! diag::CompilerError:
+            var ir_program = ir::IrProgram::create(&self.arena, diagnostics)
+            var optimizer  = ir::IrOptimizer::create(&self.arena)
+
+            if options.from_ir || str::endsWith(options.input_path, ".fir"):
+                var reader = codec::IrReader::create(&self.arena, diagnostics)
+                reader.parseFromFile(options.input_path, &ir_program)? escape
+                optimizer.optimizeProgram(&ir_program)
+            else:
+                var ast_ctx = ast::AstContext::create(&self.arena)
+                var mod_loader = loader::ModuleLoader::create(&self.arena, &ast_ctx, diagnostics, options.include_dirs, options.include_dir_count, options.mod_cache_path)
+                mod_loader.loadProgram(options.input_path)? escape
+
+                var checker = sema::TypeChecker::create(&self.arena, &ast_ctx, diagnostics)
+                checker.checkProgram()? escape
+
+                var lowerer = lower::IrLowerer::create(&self.arena, &ast_ctx, &ir_program, diagnostics)
+                lowerer.lowerProgram()? escape
+
+                optimizer.optimizeProgram(&ir_program)
+
+            if options.want_dump_ir:
+                val ir_out = options.dump_ir_path != null ? options.dump_ir_path : str::replaceExtension(options.output_path, ".fir")
+                var writer = codec::IrWriter::create(&self.arena)
+                writer.dumpToFile(&ir_program, ir_out)? escape
+
+            var emitter = x64emit::X64Emitter::create(&self.arena, diagnostics)
+            val exe_buf = emitter.emitProgram(&ir_program)? escape
+
+            fs::writeFile(options.output_path, exe_buf.data(), exe_buf.length())? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IO, "ferrum: failed to write output file")
+            return
+
+func main() -> i64:
+    var driver = CompilerDriver::create()
+    val exit_code = driver.run()
+    driver.destroy()
+    return exit_code

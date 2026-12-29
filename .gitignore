@@ -1,0 +1,17 @@
+# Build artifacts & binaries
+build/
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.old
+*.modcache
+
+# Local tooling, tests, archive & internal docs
+archive/
+.vscode/
+editors/
+tests/
+AGENTS.md
+docs/VISION.md
+docs/STAGE*_SPEC.md

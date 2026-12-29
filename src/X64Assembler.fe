@@ -1,0 +1,349 @@
+module compiler::x64Assembler
+
+import std::alloc
+
+pub const REG_RAX: i64 = 0
+pub const REG_RCX: i64 = 1
+pub const REG_RDX: i64 = 2
+pub const REG_RBX: i64 = 3
+pub const REG_RSP: i64 = 4
+pub const REG_RBP: i64 = 5
+pub const REG_RSI: i64 = 6
+pub const REG_RDI: i64 = 7
+pub const REG_R8: i64  = 8
+pub const REG_R9: i64  = 9
+pub const REG_R10: i64 = 10
+pub const REG_R11: i64 = 11
+pub const REG_R12: i64 = 12
+pub const REG_R13: i64 = 13
+pub const REG_R14: i64 = 14
+pub const REG_R15: i64 = 15
+
+pub const CC_B: u8  = 0x92
+pub const CC_AE: u8 = 0x93
+pub const CC_E: u8  = 0x94
+pub const CC_NE: u8 = 0x95
+pub const CC_BE: u8 = 0x96
+pub const CC_A: u8  = 0x97
+pub const CC_L: u8  = 0x9C
+pub const CC_GE: u8 = 0x9D
+pub const CC_LE: u8 = 0x9E
+pub const CC_G: u8  = 0x9F
+
+pub object X64Assembler:
+    public:
+        func create(buffer: *alloc::ByteBuffer) -> X64Assembler:
+            return X64Assembler { buffer: buffer }
+
+        func currentOffset(self) -> i64 = self.buffer.length()
+
+        func emitPushReg(var self, reg: i64):
+            if reg >= 8:
+                self.buffer.writeByte(0x41)
+            self.buffer.writeByte((0x50 + (reg & 7)) cast u8)
+
+        func emitPopReg(var self, reg: i64):
+            if reg >= 8:
+                self.buffer.writeByte(0x41)
+            self.buffer.writeByte((0x58 + (reg & 7)) cast u8)
+
+        func emitRet(var self):
+            self.buffer.writeByte(0xC3)
+
+        func emitMovRegReg(var self, dst: i64, src: i64):
+            if dst == src:
+                return
+            self.buffer.writeByte(X64Assembler::rexByte(1, src >> 3, 0, dst >> 3))
+            self.buffer.writeByte(0x89)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, src, dst))
+
+        func emitMovRegImm(var self, dst: i64, imm: i64):
+            if imm == 0:
+                if dst >= 8:
+                    self.buffer.writeByte(0x45)
+                self.buffer.writeByte(0x31)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, dst, dst))
+                return
+            val uimm = imm cast u64
+            if uimm <= 0xFFFFFFFF:
+                if dst >= 8:
+                    self.buffer.writeByte(0x41)
+                self.buffer.writeByte((0xB8 + (dst & 7)) cast u8)
+                self.buffer.writeU32(uimm cast u32)
+                return
+            if imm >= -2147483648 && imm < 0:
+                self.buffer.writeByte(X64Assembler::rexByte(1, 0, 0, dst >> 3))
+                self.buffer.writeByte(0xC7)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, 0, dst))
+                self.buffer.writeU32(uimm cast u32)
+                return
+            self.buffer.writeByte(X64Assembler::rexByte(1, 0, 0, dst >> 3))
+            self.buffer.writeByte((0xB8 + (dst & 7)) cast u8)
+            self.buffer.writeU64(uimm)
+
+        func emitMovRegMemDisp(var self, dst: i64, base: i64, disp: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x8B)
+            self.emitMemDisp(dst, base, disp)
+
+        func emitMovMemDispReg(var self, base: i64, disp: i64, src: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, src >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x89)
+            self.emitMemDisp(src, base, disp)
+
+        func emitLeaRegMemDisp(var self, dst: i64, base: i64, disp: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x8D)
+            self.emitMemDisp(dst, base, disp)
+
+        func emitLeaRegRip(var self, dst: i64) -> i64:
+            self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, 0))
+            self.buffer.writeByte(0x8D)
+            self.buffer.writeByte(X64Assembler::modRmByte(0, dst, 5))
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32(0)
+            return patch_offset
+
+        // Emits Windows 4 KB guard-page stack probes when frame exceeds one page.
+        func emitSubRspImm(var self, amount: i64):
+            if amount <= 0:
+                return
+            if amount < 4096:
+                if amount <= 127:
+                    self.buffer.writeByte(0x48); self.buffer.writeByte(0x83); self.buffer.writeByte(0xEC); self.buffer.writeByte(amount cast u8)
+                else:
+                    self.buffer.writeByte(0x48); self.buffer.writeByte(0x81); self.buffer.writeByte(0xEC); self.buffer.writeU32(amount cast u32)
+                return
+            var remaining = amount
+            while remaining >= 4096:
+                self.buffer.writeByte(0x48); self.buffer.writeByte(0x81); self.buffer.writeByte(0xEC); self.buffer.writeU32(4096)
+                self.buffer.writeByte(0x48); self.buffer.writeByte(0x83); self.buffer.writeByte(0x0C); self.buffer.writeByte(0x24); self.buffer.writeByte(0)
+                remaining -= 4096
+            if remaining > 0:
+                if remaining <= 127:
+                    self.buffer.writeByte(0x48); self.buffer.writeByte(0x83); self.buffer.writeByte(0xEC); self.buffer.writeByte(remaining cast u8)
+                else:
+                    self.buffer.writeByte(0x48); self.buffer.writeByte(0x81); self.buffer.writeByte(0xEC); self.buffer.writeU32(remaining cast u32)
+
+        func emitLoadRegMem(var self, dst: i64, base: i64, width: i64):
+            if width == 1:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xB6)
+                self.emitMemBase(dst, base)
+            elif width == 2:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xB7)
+                self.emitMemBase(dst, base)
+            elif width == 4:
+                if dst >= 8 || base >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x8B)
+                self.emitMemBase(dst, base)
+            else:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x8B)
+                self.emitMemBase(dst, base)
+
+        func emitStoreMemReg(var self, base: i64, src: i64, width: i64):
+            if width == 1:
+                self.buffer.writeByte(X64Assembler::rexByte(0, src >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x88)
+                self.emitMemBase(src, base)
+            elif width == 2:
+                self.buffer.writeByte(0x66)
+                if src >= 8 || base >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, src >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x89)
+                self.emitMemBase(src, base)
+            elif width == 4:
+                if src >= 8 || base >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, src >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x89)
+                self.emitMemBase(src, base)
+            else:
+                self.buffer.writeByte(X64Assembler::rexByte(1, src >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x89)
+                self.emitMemBase(src, base)
+
+        func emitAddRegReg(var self, dst: i64, src: i64) = self.emitAluRegReg(0x01, dst, src)
+        func emitSubRegReg(var self, dst: i64, src: i64) = self.emitAluRegReg(0x29, dst, src)
+        func emitAndRegReg(var self, dst: i64, src: i64) = self.emitAluRegReg(0x21, dst, src)
+        func emitOrRegReg(var self, dst: i64, src: i64)  = self.emitAluRegReg(0x09, dst, src)
+        func emitXorRegReg(var self, dst: i64, src: i64) = self.emitAluRegReg(0x31, dst, src)
+        func emitCmpRegReg(var self, lhs: i64, rhs: i64) = self.emitAluRegReg(0x39, lhs, rhs)
+
+        func emitImulRegReg(var self, dst: i64, src: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, src >> 3))
+            self.buffer.writeByte(0x0F)
+            self.buffer.writeByte(0xAF)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, dst, src))
+
+        func emitNegReg(var self, reg: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, 0, 0, reg >> 3))
+            self.buffer.writeByte(0xF7)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, 3, reg))
+
+        func emitNotReg(var self, reg: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, 0, 0, reg >> 3))
+            self.buffer.writeByte(0xF7)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, 2, reg))
+
+        func emitTestRegReg(var self, reg: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, reg >> 3, 0, reg >> 3))
+            self.buffer.writeByte(0x85)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, reg, reg))
+
+        func emitSetccAl(var self, cc_opcode: u8):
+            self.buffer.writeByte(0x0F)
+            self.buffer.writeByte(cc_opcode)
+            self.buffer.writeByte(0xC0)
+
+        func emitMovzxRegAl(var self, dst: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, 0))
+            self.buffer.writeByte(0x0F)
+            self.buffer.writeByte(0xB6)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, dst, 0))
+
+        func emitTruncRegReg(var self, dst: i64, src: i64, width: i64):
+            if width == 1:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, src >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xB6)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, dst, src))
+            elif width == 2:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, src >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xB7)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, dst, src))
+            elif width == 4:
+                if dst >= 8 || src >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, src >> 3, 0, dst >> 3))
+                self.buffer.writeByte(0x89)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, src, dst))
+            else:
+                self.emitMovRegReg(dst, src)
+
+        func emitIdivRaxRcx(var self):
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0x99)
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0xF7); self.buffer.writeByte(0xF9)
+
+        func emitUdivRaxRcx(var self):
+            self.buffer.writeByte(0x31); self.buffer.writeByte(0xD2)
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0xF7); self.buffer.writeByte(0xF1)
+
+        func emitShlRaxCl(var self):
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0xD3); self.buffer.writeByte(0xE0)
+
+        func emitShrRaxCl(var self):
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0xD3); self.buffer.writeByte(0xE8)
+
+        func emitSarRaxCl(var self):
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0xD3); self.buffer.writeByte(0xF8)
+
+        // Copies `byte_count` bytes from [rax] to [rcx] using rdx/r11 as loop scratch registers.
+        func emitCopyBytesR11(var self, byte_count: i64):
+            if byte_count <= 0:
+                return
+            self.buffer.writeByte(0x31); self.buffer.writeByte(0xD2)
+            val loop_start = self.buffer.length()
+            self.buffer.writeU32(0x101C8A44)
+            self.buffer.writeU32(0x111C8844)
+            self.buffer.writeByte(0x48); self.buffer.writeU16(0xC2FF)
+            self.buffer.writeByte(0x48); self.buffer.writeU16(0xFA81); self.buffer.writeU32(byte_count cast u32)
+            self.buffer.writeU16(0x8C0F)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32((loop_start - (patch_offset + 4)) cast u32)
+
+        // Zeroes `byte_count` bytes at [rax] using rdx as loop index.
+        func emitZeroBytesRax(var self, byte_count: i64):
+            if byte_count <= 0:
+                return
+            self.buffer.writeByte(0x31); self.buffer.writeByte(0xD2)
+            val loop_start = self.buffer.length()
+            self.buffer.writeU32(0x001004C6)
+            self.buffer.writeByte(0x48); self.buffer.writeU16(0xC2FF)
+            self.buffer.writeByte(0x48); self.buffer.writeU16(0xFA81); self.buffer.writeU32(byte_count cast u32)
+            self.buffer.writeU16(0x8C0F)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32((loop_start - (patch_offset + 4)) cast u32)
+
+        func emitJmpRel32(var self) -> i64:
+            self.buffer.writeByte(0xE9)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32(0)
+            return patch_offset
+
+        func emitTestRegJz(var self, reg: i64) -> i64:
+            self.emitTestRegReg(reg)
+            self.buffer.writeU16(0x840F)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32(0)
+            return patch_offset
+
+        func emitTestRegJnz(var self, reg: i64) -> i64:
+            self.emitTestRegReg(reg)
+            self.buffer.writeU16(0x850F)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32(0)
+            return patch_offset
+
+        func emitCallRel32(var self) -> i64:
+            self.buffer.writeByte(0xE8)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32(0)
+            return patch_offset
+
+        func emitCallIatRip(var self) -> i64:
+            self.buffer.writeU16(0x15FF)
+            val patch_offset = self.buffer.length()
+            self.buffer.writeU32(0)
+            return patch_offset
+
+        func emitCallReg(var self, reg: i64):
+            if reg >= 8:
+                self.buffer.writeByte(0x41)
+            self.buffer.writeByte(0xFF)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, 2, reg))
+
+        func patchRel32(var self, patch_offset: i64, target_offset: i64):
+            self.buffer.patchU32(patch_offset, (target_offset - (patch_offset + 4)) cast u32)
+
+    private:
+        buffer: *alloc::ByteBuffer
+
+        func rexByte(w: i64, r: i64, x: i64, b: i64) -> u8 =
+            (0x40 | ((w & 1) << 3) | ((r & 1) << 2) | ((x & 1) << 1) | (b & 1)) cast u8
+
+        func modRmByte(mode: i64, reg: i64, rm: i64) -> u8 =
+            (((mode & 3) << 6) | ((reg & 7) << 3) | (rm & 7)) cast u8
+
+        func emitAluRegReg(var self, opcode: u8, dst: i64, src: i64):
+            self.buffer.writeByte(X64Assembler::rexByte(1, src >> 3, 0, dst >> 3))
+            self.buffer.writeByte(opcode)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, src, dst))
+
+        func emitMemBase(var self, reg_field: i64, base: i64):
+            val low_bits = base & 7
+            if low_bits == 4:
+                self.buffer.writeByte(X64Assembler::modRmByte(0, reg_field, 4))
+                self.buffer.writeByte(0x24)
+            elif low_bits == 5:
+                self.buffer.writeByte(X64Assembler::modRmByte(1, reg_field, 5))
+                self.buffer.writeByte(0)
+            else:
+                self.buffer.writeByte(X64Assembler::modRmByte(0, reg_field, low_bits))
+
+        func emitMemDisp(var self, reg_field: i64, base: i64, disp: i64):
+            val low_bits = base & 7
+            if disp == 0 && low_bits != 5:
+                self.buffer.writeByte(X64Assembler::modRmByte(0, reg_field, low_bits))
+                if low_bits == 4:
+                    self.buffer.writeByte(0x24)
+            elif disp >= -128 && disp <= 127:
+                self.buffer.writeByte(X64Assembler::modRmByte(1, reg_field, low_bits))
+                if low_bits == 4:
+                    self.buffer.writeByte(0x24)
+                self.buffer.writeByte((disp & 0xFF) cast u8)
+            else:
+                self.buffer.writeByte(X64Assembler::modRmByte(2, reg_field, low_bits))
+                if low_bits == 4:
+                    self.buffer.writeByte(0x24)
+                self.buffer.writeU32(disp cast u32)
