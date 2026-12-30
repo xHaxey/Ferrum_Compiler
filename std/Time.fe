@@ -1,0 +1,63 @@
+module std::time
+
+import std::win
+
+global g_qpc_frequency: i64 = 0
+
+pub func tickFrequency() -> i64:
+    if g_qpc_frequency == 0:
+        var freq: i64 = 0
+        win::QueryPerformanceFrequency(&freq)
+        g_qpc_frequency = freq > 0 ? freq : 1
+    return g_qpc_frequency
+
+pub func monotonicTicks() -> i64:
+    var count: i64 = 0
+    win::QueryPerformanceCounter(&count)
+    return count
+
+pub func monotonicSeconds() -> f64:
+    val ticks = monotonicTicks()
+    val freq  = tickFrequency()
+    return (ticks cast f64) / (freq cast f64)
+
+pub func monotonicMillis() -> i64:
+    val ticks = monotonicTicks()
+    val freq  = tickFrequency()
+    return (ticks / freq) * 1000 + ((ticks % freq) * 1000) / freq
+
+pub func sleepMillis(milliseconds: u32):
+    win::Sleep(milliseconds)
+
+pub object Instant:
+    public:
+        ticks: i64
+
+        func now() -> Instant:
+            return Instant { ticks: monotonicTicks() }
+
+        func ticksSince(self, earlier: Instant) -> i64:
+            return self.ticks - earlier.ticks
+
+        func secondsSince(self, earlier: Instant) -> f64:
+            val delta = self.ticks - earlier.ticks
+            return (delta cast f64) / (tickFrequency() cast f64)
+
+        func millisSince(self, earlier: Instant) -> f64:
+            return self.secondsSince(earlier) * 1000.0
+
+        func microsSince(self, earlier: Instant) -> i64:
+            val delta = self.ticks - earlier.ticks
+            val freq  = tickFrequency()
+            return (delta / freq) * 1000000 + ((delta % freq) * 1000000) / freq
+
+        func elapsedSeconds(self) -> f64:
+            val current = Instant::now()
+            return current.secondsSince(*self)
+
+        func elapsedMillis(self) -> f64:
+            return self.elapsedSeconds() * 1000.0
+
+        func elapsedMicros(self) -> i64:
+            val current = Instant::now()
+            return current.microsSince(*self)

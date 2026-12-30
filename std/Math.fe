@@ -1,0 +1,377 @@
+module std::math
+
+pub const PI: f64         = 3.14159265358979323846
+pub const TAU: f64        = 6.28318530717958647692
+pub const HALF_PI: f64    = 1.57079632679489661923
+pub const QUARTER_PI: f64 = 0.78539816339744830962
+pub const E: f64          = 2.71828182845904523536
+pub const LN2: f64        = 0.69314718055994530942
+pub const SQRT2: f64      = 1.41421356237309504880
+pub const DEG_TO_RAD: f64 = 0.01745329251994329577
+pub const RAD_TO_DEG: f64 = 57.29577951308232087680
+
+pub const PI_F32: f32         = 3.14159265358979323846
+pub const TAU_F32: f32        = 6.28318530717958647692
+pub const HALF_PI_F32: f32    = 1.57079632679489661923
+pub const E_F32: f32          = 2.71828182845904523536
+pub const SQRT2_F32: f32      = 1.41421356237309504880
+pub const DEG_TO_RAD_F32: f32 = 0.01745329251994329577
+pub const RAD_TO_DEG_F32: f32 = 57.29577951308232087680
+
+union FloatBits64:
+    f: f64
+    u: u64
+
+union FloatBits32:
+    f: f32
+    u: u32
+
+func f64ToBits(x: f64) -> u64:
+    val b = FloatBits64 { f: x }
+    return b.u
+
+func bitsToF64(u: u64) -> f64:
+    val b = FloatBits64 { u: u }
+    return b.f
+
+func f32ToBits(x: f32) -> u32:
+    val b = FloatBits32 { f: x }
+    return b.u
+
+func bitsToF32(u: u32) -> f32:
+    val b = FloatBits32 { u: u }
+    return b.f
+
+// === Classification ===
+
+pub func isNaN(x: f64) -> bool = x != x
+pub func isNaNF32(x: f32) -> bool = x != x
+
+pub func isInfinite(x: f64) -> bool:
+    val bits = f64ToBits(x) & 0x7FFFFFFFFFFFFFFF
+    return bits == 0x7FF0000000000000
+
+pub func isInfiniteF32(x: f32) -> bool:
+    val bits = f32ToBits(x) & 0x7FFFFFFF
+    return bits == 0x7F800000
+
+pub func isFinite(x: f64) -> bool:
+    val exp = (f64ToBits(x) >> 52) & 0x7FF
+    return exp != 0x7FF
+
+pub func isFiniteF32(x: f32) -> bool:
+    val exp = (f32ToBits(x) >> 23) & 0xFF
+    return exp != 0xFF
+
+// === Basic scalar operations ===
+
+pub func abs(x: f64) -> f64:
+    return bitsToF64(f64ToBits(x) & 0x7FFFFFFFFFFFFFFF)
+
+pub func absF32(x: f32) -> f32:
+    return bitsToF32(f32ToBits(x) & 0x7FFFFFFF)
+
+pub func min(a: f64, b: f64) -> f64 = a < b ? a : b
+pub func max(a: f64, b: f64) -> f64 = a > b ? a : b
+pub func minF32(a: f32, b: f32) -> f32 = a < b ? a : b
+pub func maxF32(a: f32, b: f32) -> f32 = a > b ? a : b
+
+pub func clamp(x: f64, low: f64, high: f64) -> f64:
+    if x < low:
+        return low
+    if x > high:
+        return high
+    return x
+
+pub func clampF32(x: f32, low: f32, high: f32) -> f32:
+    if x < low:
+        return low
+    if x > high:
+        return high
+    return x
+
+pub func sign(x: f64) -> f64:
+    if x > 0.0:
+        return 1.0
+    if x < 0.0:
+        return -1.0
+    return 0.0
+
+pub func signF32(x: f32) -> f32:
+    if x > 0.0:
+        return 1.0
+    if x < 0.0:
+        return -1.0
+    return 0.0
+
+pub func lerp(a: f64, b: f64, t: f64) -> f64 = a + (b - a) * t
+pub func lerpF32(a: f32, b: f32, t: f32) -> f32 = a + (b - a) * t
+
+pub func inverseLerp(a: f64, b: f64, value: f64) -> f64:
+    if a == b:
+        return 0.0
+    return (value - a) / (b - a)
+
+pub func inverseLerpF32(a: f32, b: f32, value: f32) -> f32:
+    if a == b:
+        return 0.0
+    return (value - a) / (b - a)
+
+pub func smoothstep(edge0: f64, edge1: f64, x: f64) -> f64:
+    val t = clamp(inverseLerp(edge0, edge1, x), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+pub func smoothstepF32(edge0: f32, edge1: f32, x: f32) -> f32:
+    val t = clampF32(inverseLerpF32(edge0, edge1, x), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+// === Rounding & remainder ===
+
+pub func trunc(x: f64) -> f64:
+    if !isFinite(x) || abs(x) >= 4503599627370496.0:
+        return x
+    return (x cast i64) cast f64
+
+pub func truncF32(x: f32) -> f32:
+    if !isFiniteF32(x) || absF32(x) >= 8388608.0:
+        return x
+    return (x cast i64) cast f32
+
+pub func floor(x: f64) -> f64:
+    val t = trunc(x)
+    return (x < t) ? (t - 1.0) : t
+
+pub func floorF32(x: f32) -> f32:
+    val t = truncF32(x)
+    return (x < t) ? (t - 1.0) : t
+
+pub func ceil(x: f64) -> f64:
+    val t = trunc(x)
+    return (x > t) ? (t + 1.0) : t
+
+pub func ceilF32(x: f32) -> f32:
+    val t = truncF32(x)
+    return (x > t) ? (t + 1.0) : t
+
+pub func round(x: f64) -> f64:
+    return x >= 0.0 ? floor(x + 0.5) : ceil(x - 0.5)
+
+pub func roundF32(x: f32) -> f32:
+    return x >= 0.0 ? floorF32(x + 0.5) : ceilF32(x - 0.5)
+
+pub func fract(x: f64) -> f64 = x - floor(x)
+pub func fractF32(x: f32) -> f32 = x - floorF32(x)
+
+pub func fmod(x: f64, y: f64) -> f64:
+    if y == 0.0 || !isFinite(x):
+        return 0.0 / 0.0
+    if !isFinite(y):
+        return x
+    return x - trunc(x / y) * y
+
+pub func fmodF32(x: f32, y: f32) -> f32:
+    return fmod(x cast f64, y cast f64) cast f32
+
+// === Analytical functions (IEEE-754 double precision) ===
+
+pub func sqrt(x: f64) -> f64:
+    if x < 0.0:
+        return 0.0 / 0.0
+    if x == 0.0 || !isFinite(x):
+        return x
+    val bits = f64ToBits(x)
+    val guess_bits = ((bits - 0x3FF0000000000000) >> 1) + 0x3FF0000000000000
+    var y = bitsToF64(guess_bits)
+    for iter in 0..6:
+        y = 0.5 * (y + x / y)
+    return y
+
+pub func sqrtF32(x: f32) -> f32 = sqrt(x cast f64) cast f32
+
+func sinReduced(r: f64) -> f64:
+    val r2 = r * r
+    var term = r
+    var sum = r
+    for k in 1..9:
+        val d = (2 * k) cast f64
+        term = -term * r2 / (d * (d + 1.0))
+        sum += term
+    return sum
+
+func cosReduced(r: f64) -> f64:
+    val r2 = r * r
+    var term: f64 = 1.0
+    var sum: f64 = 1.0
+    for k in 1..9:
+        val d = (2 * k - 1) cast f64
+        term = -term * r2 / (d * (d + 1.0))
+        sum += term
+    return sum
+
+pub func sin(x: f64) -> f64:
+    if !isFinite(x):
+        return 0.0 / 0.0
+    val k_f = round(x / HALF_PI)
+    val k   = k_f cast i64
+    val r   = x - k_f * HALF_PI
+    val q   = ((k % 4) + 4) % 4
+    if q == 0:
+        return sinReduced(r)
+    if q == 1:
+        return cosReduced(r)
+    if q == 2:
+        return -sinReduced(r)
+    return -cosReduced(r)
+
+pub func cos(x: f64) -> f64:
+    if !isFinite(x):
+        return 0.0 / 0.0
+    val k_f = round(x / HALF_PI)
+    val k   = k_f cast i64
+    val r   = x - k_f * HALF_PI
+    val q   = ((k % 4) + 4) % 4
+    if q == 0:
+        return cosReduced(r)
+    if q == 1:
+        return -sinReduced(r)
+    if q == 2:
+        return -cosReduced(r)
+    return sinReduced(r)
+
+pub func tan(x: f64) -> f64:
+    return sin(x) / cos(x)
+
+pub func sinF32(x: f32) -> f32 = sin(x cast f64) cast f32
+pub func cosF32(x: f32) -> f32 = cos(x cast f64) cast f32
+pub func tanF32(x: f32) -> f32 = tan(x cast f64) cast f32
+
+func atanSmall(t: f64) -> f64:
+    val t2 = t * t
+    var power = t
+    var sum = t
+    for k in 1..16:
+        power = -power * t2
+        sum += power / ((2 * k + 1) cast f64)
+    return sum
+
+pub func atan(x: f64) -> f64:
+    if isNaN(x):
+        return x
+    val neg = x < 0.0
+    val ax  = neg ? -x : x
+    var res: f64 = 0.0
+    if ax > 2.414213562373095:
+        res = HALF_PI - atanSmall(1.0 / ax)
+    elif ax > 0.414213562373095:
+        res = QUARTER_PI + atanSmall((ax - 1.0) / (ax + 1.0))
+    else:
+        res = atanSmall(ax)
+    return neg ? -res : res
+
+pub func atanF32(x: f32) -> f32 = atan(x cast f64) cast f32
+
+pub func atan2(y: f64, x: f64) -> f64:
+    if isNaN(y) || isNaN(x):
+        return 0.0 / 0.0
+    if x > 0.0:
+        return atan(y / x)
+    if x < 0.0:
+        return y >= 0.0 ? (atan(y / x) + PI) : (atan(y / x) - PI)
+    if y > 0.0:
+        return HALF_PI
+    if y < 0.0:
+        return -HALF_PI
+    return 0.0
+
+pub func atan2F32(y: f32, x: f32) -> f32 = atan2(y cast f64, x cast f64) cast f32
+
+func scalePow2(x: f64, k: i64) -> f64:
+    if k > 1023:
+        return bitsToF64(0x7FF0000000000000)
+    if k < -1022:
+        val half = scalePow2(x, k + 512)
+        val scale = bitsToF64(((1023 - 512) cast u64) << 52)
+        return half * scale
+    val factor = bitsToF64(((k + 1023) cast u64) << 52)
+    return x * factor
+
+pub func exp(x: f64) -> f64:
+    if isNaN(x):
+        return x
+    if x > 709.782712893384:
+        return bitsToF64(0x7FF0000000000000)
+    if x < -745.1332191019412:
+        return 0.0
+    val k_f = round(x / LN2)
+    val k   = k_f cast i64
+    val r   = x - k_f * LN2
+    var term: f64 = 1.0
+    var sum: f64  = 1.0
+    for n in 1..15:
+        term = term * r / (n cast f64)
+        sum += term
+    return scalePow2(sum, k)
+
+pub func expF32(x: f32) -> f32 = exp(x cast f64) cast f32
+
+pub func ln(x: f64) -> f64:
+    if isNaN(x) || x < 0.0:
+        return 0.0 / 0.0
+    if x == 0.0:
+        return bitsToF64(0xFFF0000000000000)
+    if isInfinite(x):
+        return x
+    var v = x
+    var e: i64 = 0
+    val raw = f64ToBits(v)
+    val raw_exp = ((raw >> 52) & 0x7FF) cast i64
+    if raw_exp == 0:
+        // Normalize subnormal by scaling up 2^54
+        v = v * 18014398509481984.0
+        e -= 54
+    val bits = f64ToBits(v)
+    e += (((bits >> 52) & 0x7FF) cast i64) - 1023
+    var m = bitsToF64((bits & 0x000FFFFFFFFFFFFF) | 0x3FF0000000000000)
+    if m > SQRT2:
+        m = m * 0.5
+        e += 1
+    val t  = (m - 1.0) / (m + 1.0)
+    val t2 = t * t
+    var power = t
+    var series = t
+    for k in 1..10:
+        power = power * t2
+        series += power / ((2 * k + 1) cast f64)
+    return (e cast f64) * LN2 + 2.0 * series
+
+pub func lnF32(x: f32) -> f32 = ln(x cast f64) cast f32
+
+pub func pow(base: f64, exponent: f64) -> f64:
+    if exponent == 0.0 || base == 1.0:
+        return 1.0
+    if isNaN(base) || isNaN(exponent):
+        return 0.0 / 0.0
+    if base == 0.0:
+        return exponent > 0.0 ? 0.0 : bitsToF64(0x7FF0000000000000)
+    if base < 0.0:
+        val tr = trunc(exponent)
+        if tr != exponent:
+            return 0.0 / 0.0
+        val mag = exp(exponent * ln(-base))
+        val is_odd = ((tr cast i64) & 1) != 0
+        return is_odd ? -mag : mag
+    return exp(exponent * ln(base))
+
+pub func powF32(base: f32, exponent: f32) -> f32 = pow(base cast f64, exponent cast f64) cast f32
+
+// === Integer helpers ===
+
+pub func absI64(x: i64) -> i64 = x < 0 ? -x : x
+pub func minI64(a: i64, b: i64) -> i64 = a < b ? a : b
+pub func maxI64(a: i64, b: i64) -> i64 = a > b ? a : b
+pub func clampI64(x: i64, low: i64, high: i64) -> i64 = x < low ? low : (x > high ? high : x)
+
+pub func absI32(x: i32) -> i32 = x < 0 ? -x : x
+pub func minI32(a: i32, b: i32) -> i32 = a < b ? a : b
+pub func maxI32(a: i32, b: i32) -> i32 = a > b ? a : b
+pub func clampI32(x: i32, low: i32, high: i32) -> i32 = x < low ? low : (x > high ? high : x)

@@ -1,0 +1,178 @@
+module std::utf
+
+import std::alloc
+import std::str
+
+pub const REPLACEMENT_CHAR: u32 = 0xFFFD
+
+pub struct UtfDecodeResult:
+    codepoint: u32
+    byte_len: i64
+
+pub struct Utf16Buffer:
+    data: *u16
+    code_units: i64
+
+pub func isUtf8Continuation(byte: u8) -> bool = (byte & 0xC0) == 0x80
+
+pub func utf8CharLength(lead_byte: u8) -> i64:
+    if (lead_byte & 0x80) == 0:
+        return 1
+    if (lead_byte & 0xE0) == 0xC0:
+        return 2
+    if (lead_byte & 0xF0) == 0xE0:
+        return 3
+    if (lead_byte & 0xF8) == 0xF0:
+        return 4
+    return 1
+
+pub func decodeUtf8(bytes: *u8, byte_len: i64, offset: i64) -> UtfDecodeResult:
+    if offset < 0 || offset >= byte_len:
+        return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 0 }
+
+    val b0 = bytes[offset]
+    if (b0 & 0x80) == 0:
+        return UtfDecodeResult { codepoint: b0 cast u32, byte_len: 1 }
+
+    if (b0 & 0xE0) == 0xC0:
+        if offset + 1 >= byte_len:
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        val b1 = bytes[offset + 1]
+        if !isUtf8Continuation(b1):
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        val cp = (((b0 & 0x1F) cast u32) << 6) | ((b1 & 0x3F) cast u32)
+        if cp < 0x80:
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        return UtfDecodeResult { codepoint: cp, byte_len: 2 }
+
+    if (b0 & 0xF0) == 0xE0:
+        if offset + 2 >= byte_len:
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        val b1 = bytes[offset + 1]
+        val b2 = bytes[offset + 2]
+        if !isUtf8Continuation(b1) || !isUtf8Continuation(b2):
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        val cp = (((b0 & 0x0F) cast u32) << 12) | (((b1 & 0x3F) cast u32) << 6) | ((b2 & 0x3F) cast u32)
+        if cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF):
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        return UtfDecodeResult { codepoint: cp, byte_len: 3 }
+
+    if (b0 & 0xF8) == 0xF0:
+        if offset + 3 >= byte_len:
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        val b1 = bytes[offset + 1]
+        val b2 = bytes[offset + 2]
+        val b3 = bytes[offset + 3]
+        if !isUtf8Continuation(b1) || !isUtf8Continuation(b2) || !isUtf8Continuation(b3):
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        val cp = (((b0 & 0x07) cast u32) << 18) | (((b1 & 0x3F) cast u32) << 12) | (((b2 & 0x3F) cast u32) << 6) | ((b3 & 0x3F) cast u32)
+        if cp < 0x10000 || cp > 0x10FFFF:
+            return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+        return UtfDecodeResult { codepoint: cp, byte_len: 4 }
+
+    return UtfDecodeResult { codepoint: REPLACEMENT_CHAR, byte_len: 1 }
+
+pub func encodeUtf8(codepoint: u32, out_buf: *u8) -> i64:
+    var cp = codepoint
+    if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF):
+        cp = REPLACEMENT_CHAR
+    if cp < 0x80:
+        out_buf[0] = cp cast u8
+        return 1
+    if cp < 0x800:
+        out_buf[0] = (0xC0 | (cp >> 6)) cast u8
+        out_buf[1] = (0x80 | (cp & 0x3F)) cast u8
+        return 2
+    if cp < 0x10000:
+        out_buf[0] = (0xE0 | (cp >> 12)) cast u8
+        out_buf[1] = (0x80 | ((cp >> 6) & 0x3F)) cast u8
+        out_buf[2] = (0x80 | (cp & 0x3F)) cast u8
+        return 3
+    out_buf[0] = (0xF0 | (cp >> 18)) cast u8
+    out_buf[1] = (0x80 | ((cp >> 12) & 0x3F)) cast u8
+    out_buf[2] = (0x80 | ((cp >> 6) & 0x3F)) cast u8
+    out_buf[3] = (0x80 | (cp & 0x3F)) cast u8
+    return 4
+
+pub func utf8NextCharOffset(bytes: *u8, byte_len: i64, offset: i64) -> i64:
+    if offset >= byte_len:
+        return byte_len
+    val decoded = decodeUtf8(bytes, byte_len, offset)
+    val next = offset + (decoded.byte_len > 0 ? decoded.byte_len : 1)
+    return next > byte_len ? byte_len : next
+
+pub func utf8PrevCharOffset(bytes: *u8, offset: i64) -> i64:
+    if offset <= 0:
+        return 0
+    var cursor = offset - 1
+    var steps = 0
+    while cursor > 0 && steps < 3 && isUtf8Continuation(bytes[cursor]):
+        cursor -= 1
+        steps += 1
+    return cursor
+
+pub func utf8CodepointCount(bytes: *u8, byte_len: i64) -> i64:
+    var count = 0
+    var pos = 0
+    while pos < byte_len:
+        val decoded = decodeUtf8(bytes, byte_len, pos)
+        pos += decoded.byte_len > 0 ? decoded.byte_len : 1
+        count += 1
+    return count
+
+pub func utf16Length(utf16: *u16) -> i64:
+    if utf16 == null:
+        return 0
+    var len = 0
+    while utf16[len] != 0:
+        len += 1
+    return len
+
+pub func utf8ToUtf16(allocator: alloc::IAllocator, utf8: *u8, byte_len: i64) -> Utf16Buffer:
+    val capacity_units = (byte_len > 0 ? byte_len : 0) + 1
+    val out = allocator.allocate(capacity_units * 2) cast *u16
+    var out_idx = 0
+    var pos = 0
+    while pos < byte_len:
+        val decoded = decodeUtf8(utf8, byte_len, pos)
+        pos += decoded.byte_len > 0 ? decoded.byte_len : 1
+        val cp = decoded.codepoint
+        if cp <= 0xFFFF:
+            out[out_idx] = cp cast u16
+            out_idx += 1
+        else:
+            val adjusted = cp - 0x10000
+            out[out_idx]     = (0xD800 + (adjusted >> 10)) cast u16
+            out[out_idx + 1] = (0xDC00 + (adjusted & 0x3FF)) cast u16
+            out_idx += 2
+    out[out_idx] = 0
+    return Utf16Buffer { data: out, code_units: out_idx }
+
+pub func cstrToUtf16(allocator: alloc::IAllocator, text: *u8) -> Utf16Buffer:
+    return utf8ToUtf16(allocator, text, str::length(text))
+
+pub func utf16ToUtf8(allocator: alloc::IAllocator, utf16: *u16, code_units: i64) -> *u8:
+    val init_cap = (code_units > 0 ? code_units * 3 : 16) + 1
+    var buffer = alloc::ByteBuffer::create(allocator, init_cap)
+    var tmp: [u8; 4]
+    val tmp_ptr = tmp cast *u8
+    var idx = 0
+    while idx < code_units:
+        val unit = utf16[idx] cast u32
+        idx += 1
+        var cp = unit
+        if unit >= 0xD800 && unit <= 0xDBFF:
+            if idx < code_units:
+                val low = utf16[idx] cast u32
+                if low >= 0xDC00 && low <= 0xDFFF:
+                    cp = 0x10000 + (((unit - 0xD800) << 10) | (low - 0xDC00))
+                    idx += 1
+                else:
+                    cp = REPLACEMENT_CHAR
+            else:
+                cp = REPLACEMENT_CHAR
+        elif unit >= 0xDC00 && unit <= 0xDFFF:
+            cp = REPLACEMENT_CHAR
+        val n = encodeUtf8(cp, tmp_ptr)
+        buffer.writeBytes(tmp_ptr, n)
+    return buffer.asCString()

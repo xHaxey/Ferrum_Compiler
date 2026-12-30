@@ -30,6 +30,9 @@ pub extern "kernel32.dll" func SetHandleInformation(handle: *u8, mask: u32, flag
 pub extern "kernel32.dll" func CreateProcessA(application_name: *u8, command_line: *u8, process_attributes: *u8, thread_attributes: *u8, inherit_handles: u32, creation_flags: u32, environment: *u8, current_directory: *u8, startup_info: *u8, process_info: *u8) -> u32
 pub extern "kernel32.dll" func WaitForSingleObject(handle: *u8, timeout_ms: u32) -> u32
 pub extern "kernel32.dll" func GetExitCodeProcess(process_handle: *u8, out_exit_code: *u32) -> u32
+pub extern "kernel32.dll" func QueryPerformanceCounter(out_count: *i64) -> u32
+pub extern "kernel32.dll" func QueryPerformanceFrequency(out_freq: *i64) -> u32
+pub extern "kernel32.dll" func Sleep(milliseconds: u32)
 
 pub const STD_INPUT_HANDLE: i64          = -10
 pub const STD_OUTPUT_HANDLE: i64         = -11

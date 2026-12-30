@@ -81,3 +81,11 @@ pub struct FileContent:
 - **`std::hash` (`Hash.fe`):** kryptograficzny FIPS 180-4 SHA-256: `sha256Bytes(data, len) -> *u8` oraz `sha256File(path) -> *u8 ! fs::IoError` (64-znakowy wielkoliterowy hex).
 - **`std::mem` (`Mem.fe`):** `alignUp`, `copyMemory`, `fillMemory`, `compareMemory`, `initDefaultArena`, `arenaAlloc`, `arenaUsedBytes`.
 - **`std::win` (`Win.fe`):** bezpośrednie deklaracje `extern "kernel32.dll"` i stałe WinAPI.
+
+---
+
+## 6. `std::utf`, `std::time` i `std::math`
+
+- **`std::utf` (`std/Utf.fe`):** kodowanie i dekodowanie UTF-8 (`decodeUtf8`, `encodeUtf8`, `utf8CharLength`, `isUtf8Continuation`, `utf8NextCharOffset`, `utf8PrevCharOffset`, `utf8CodepointCount`, `REPLACEMENT_CHAR = 0xFFFD`) oraz konwersje UTF-8 ↔ UTF-16 z obsługą par surogatów pod Win32 `W`-API (`utf8ToUtf16`, `cstrToUtf16`, `utf16ToUtf8`, `utf16Length`).
+- **`std::time` (`std/Time.fe`):** monotoniczny zegar wysokiej rozdzielczości na `QueryPerformanceCounter` (`monotonicTicks`, `tickFrequency`, `monotonicSeconds`, `monotonicMillis`, `sleepMillis`) oraz obiekt `Instant` (`Instant::now()`, `ticksSince`, `secondsSince`, `millisSince`, `microsSince`, `elapsedSeconds`, `elapsedMillis`, `elapsedMicros`).
+- **`std::math` (`std/Math.fe`):** matematyka skalarna IEEE-754 w czystym Ferrum (bez `msvcrt`): stałe (`PI`, `TAU`, `HALF_PI`, `QUARTER_PI`, `E`, `LN2`, `SQRT2`, `DEG_TO_RAD`, `RAD_TO_DEG` + warianty `*_F32`), klasyfikacja (`isNaN`, `isInfinite`, `isFinite`), podstawowe (`abs`, `min`, `max`, `clamp`, `sign`, `lerp`, `inverseLerp`, `smoothstep`), zaokrąglenia (`floor`, `ceil`, `round`, `trunc`, `fract`, `fmod`), analityczne (`sqrt`, `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `ln`, `pow` + warianty `*F32`) oraz całkowite (`absI64`, `minI64`, `maxI64`, `clampI64`, `absI32`, `minI32`, `maxI32`, `clampI32`).

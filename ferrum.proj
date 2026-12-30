@@ -97,6 +97,11 @@ tests:
         exit: 42
         ir_roundtrip: true
 
+    test "17_std_utf_time_math":
+        src: "tests/17_std_utf_time_math.fe"
+        exit: 42
+        ir_roundtrip: true
+
     test "err_immutable":
         src: "tests/err_immutable.fe"
         expect_error: "immutable"
