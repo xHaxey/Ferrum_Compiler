@@ -236,14 +236,27 @@ pub object X64Emitter:
             asm.emitPushReg(x64::REG_RBP)
             asm.emitMovRegReg(x64::REG_RBP, x64::REG_RSP)
 
+            val fmask = func_entry.float_param_mask
             if func_entry.param_count >= 1:
-                asm.emitMovMemDispReg(x64::REG_RBP, 16, x64::REG_RCX)
+                if (fmask & 1) != 0:
+                    asm.emitMovsdMemDispXmm(x64::REG_RBP, 16, 0)
+                else:
+                    asm.emitMovMemDispReg(x64::REG_RBP, 16, x64::REG_RCX)
             if func_entry.param_count >= 2:
-                asm.emitMovMemDispReg(x64::REG_RBP, 24, x64::REG_RDX)
+                if (fmask & 2) != 0:
+                    asm.emitMovsdMemDispXmm(x64::REG_RBP, 24, 1)
+                else:
+                    asm.emitMovMemDispReg(x64::REG_RBP, 24, x64::REG_RDX)
             if func_entry.param_count >= 3:
-                asm.emitMovMemDispReg(x64::REG_RBP, 32, x64::REG_R8)
+                if (fmask & 4) != 0:
+                    asm.emitMovsdMemDispXmm(x64::REG_RBP, 32, 2)
+                else:
+                    asm.emitMovMemDispReg(x64::REG_RBP, 32, x64::REG_R8)
             if func_entry.param_count >= 4:
-                asm.emitMovMemDispReg(x64::REG_RBP, 40, x64::REG_R9)
+                if (fmask & 8) != 0:
+                    asm.emitMovsdMemDispXmm(x64::REG_RBP, 40, 3)
+                else:
+                    asm.emitMovMemDispReg(x64::REG_RBP, 40, x64::REG_R9)
 
             for si in 0..self.saved_count:
                 asm.emitPushReg(self.saved_regs[si])
@@ -326,11 +339,14 @@ pub object X64Emitter:
                         self.storeVRegFrom(asm, dst, x64::REG_RAX)
                     continue
 
-                if op == ir::IrOp::LOAD:
+                if op == ir::IrOp::LOAD || op == ir::IrOp::LOADS:
                     val ptr_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
                     val dst_reg = self.reg_alloc.physRegFor(dst)
                     val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
-                    asm.emitLoadRegMem(target_reg, ptr_reg, inst.aux)
+                    if op == ir::IrOp::LOADS:
+                        asm.emitLoadSignedRegMem(target_reg, ptr_reg, inst.aux)
+                    else:
+                        asm.emitLoadRegMem(target_reg, ptr_reg, inst.aux)
                     if dst_reg < 0:
                         self.storeVRegFrom(asm, dst, x64::REG_RAX)
                     continue
@@ -457,13 +473,129 @@ pub object X64Emitter:
                         self.storeVRegFrom(asm, dst, x64::REG_RAX)
                     continue
 
-                if op == ir::IrOp::TRUNC:
+                if op == ir::IrOp::TRUNC || op == ir::IrOp::SEXT:
                     val src_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
                     val dst_reg = self.reg_alloc.physRegFor(dst)
                     val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
-                    asm.emitTruncRegReg(target_reg, src_reg, inst.aux)
+                    if op == ir::IrOp::SEXT:
+                        asm.emitSextRegReg(target_reg, src_reg, inst.aux)
+                    else:
+                        asm.emitTruncRegReg(target_reg, src_reg, inst.aux)
                     if dst_reg < 0:
                         self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::F32_NEG || op == ir::IrOp::F64_NEG:
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    self.loadVRegInto(asm, inst.src1, target_reg)
+                    if op == ir::IrOp::F32_NEG:
+                        asm.emitMovRegImm(x64::REG_RCX, 0x80000000)
+                        asm.emitXorRegReg(target_reg, x64::REG_RCX)
+                        asm.emitTruncRegReg(target_reg, target_reg, 4)
+                    else:
+                        asm.emitMovRegImm(x64::REG_RCX, ((1 cast u64) << 63) cast i64)
+                        asm.emitXorRegReg(target_reg, x64::REG_RCX)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if (op == ir::IrOp::F32_ADD || op == ir::IrOp::F32_SUB || op == ir::IrOp::F32_MUL || op == ir::IrOp::F32_DIV ||
+                    op == ir::IrOp::F64_ADD || op == ir::IrOp::F64_SUB || op == ir::IrOp::F64_MUL || op == ir::IrOp::F64_DIV):
+                    val is_f32 = (op == ir::IrOp::F32_ADD || op == ir::IrOp::F32_SUB || op == ir::IrOp::F32_MUL || op == ir::IrOp::F32_DIV)
+                    val r1 = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val r2 = self.readVReg(asm, inst.src2, x64::REG_RCX)
+                    if is_f32:
+                        asm.emitMovdXmmReg(0, r1)
+                        asm.emitMovdXmmReg(1, r2)
+                    else:
+                        asm.emitMovqXmmReg(0, r1)
+                        asm.emitMovqXmmReg(1, r2)
+                    var op_byte: u8 = 0x58
+                    if op == ir::IrOp::F32_SUB || op == ir::IrOp::F64_SUB:
+                        op_byte = 0x5C
+                    elif op == ir::IrOp::F32_MUL || op == ir::IrOp::F64_MUL:
+                        op_byte = 0x59
+                    elif op == ir::IrOp::F32_DIV || op == ir::IrOp::F64_DIV:
+                        op_byte = 0x5E
+                    asm.emitSseScalarBinOp(is_f32, op_byte)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    if is_f32:
+                        asm.emitMovdRegXmm(target_reg, 0)
+                    else:
+                        asm.emitMovqRegXmm(target_reg, 0)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::F32_CMP || op == ir::IrOp::F64_CMP:
+                    val is_f32 = op == ir::IrOp::F32_CMP
+                    val r1 = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val r2 = self.readVReg(asm, inst.src2, x64::REG_RCX)
+                    if is_f32:
+                        asm.emitMovdXmmReg(0, r1)
+                        asm.emitMovdXmmReg(1, r2)
+                    else:
+                        asm.emitMovqXmmReg(0, r1)
+                        asm.emitMovqXmmReg(1, r2)
+                    asm.emitSseCmpSetAl(is_f32, inst.aux)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitMovzxRegAl(target_reg)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::F32_TO_F64 || op == ir::IrOp::F64_TO_F32:
+                    val src_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    if op == ir::IrOp::F32_TO_F64:
+                        asm.emitMovdXmmReg(0, src_reg)
+                        asm.emitCvtss2sdXmm0()
+                        asm.emitMovqRegXmm(target_reg, 0)
+                    else:
+                        asm.emitMovqXmmReg(0, src_reg)
+                        asm.emitCvtsd2ssXmm0()
+                        asm.emitMovdRegXmm(target_reg, 0)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::I64_TO_F32 || op == ir::IrOp::I64_TO_F64 || op == ir::IrOp::U64_TO_F32 || op == ir::IrOp::U64_TO_F64:
+                    self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
+                    val is_f32 = (op == ir::IrOp::I64_TO_F32 || op == ir::IrOp::U64_TO_F32)
+                    if op == ir::IrOp::I64_TO_F32:
+                        asm.emitCvtsi2ssXmm0Rax()
+                    elif op == ir::IrOp::I64_TO_F64:
+                        asm.emitCvtsi2sdXmm0Rax()
+                    else:
+                        asm.emitCvtU64ToFloatXmm0Rax(is_f32)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    if is_f32:
+                        asm.emitMovdRegXmm(target_reg, 0)
+                    else:
+                        asm.emitMovqRegXmm(target_reg, 0)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::F32_TO_I64 || op == ir::IrOp::F64_TO_I64 || op == ir::IrOp::F32_TO_U64 || op == ir::IrOp::F64_TO_U64:
+                    val is_f32 = (op == ir::IrOp::F32_TO_I64 || op == ir::IrOp::F32_TO_U64)
+                    val src_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    if is_f32:
+                        asm.emitMovdXmmReg(0, src_reg)
+                    else:
+                        asm.emitMovqXmmReg(0, src_reg)
+                    if op == ir::IrOp::F32_TO_I64:
+                        asm.emitCvttss2siRaxXmm0()
+                    elif op == ir::IrOp::F64_TO_I64:
+                        asm.emitCvttsd2siRaxXmm0()
+                    else:
+                        asm.emitCvtFloatToU64RaxXmm0(is_f32)
+                    self.storeVRegFrom(asm, dst, x64::REG_RAX)
                     continue
 
                 if op == ir::IrOp::CMP:
@@ -513,6 +645,16 @@ pub object X64Emitter:
                     if arg_count >= 4:
                         asm.emitMovRegReg(x64::REG_R9, x64::REG_R11)
 
+                    val abi_flags = inst.imm
+                    if (abi_flags & 1) != 0:
+                        asm.emitMovqXmmReg(0, x64::REG_RCX)
+                    if (abi_flags & 2) != 0:
+                        asm.emitMovqXmmReg(1, x64::REG_RDX)
+                    if (abi_flags & 4) != 0:
+                        asm.emitMovqXmmReg(2, x64::REG_R8)
+                    if (abi_flags & 8) != 0:
+                        asm.emitMovqXmmReg(3, x64::REG_R9)
+
                     if op == ir::IrOp::CALL_EXT:
                         self.addFixup(FixupKind::IAT, asm.emitCallIatRip(), inst.aux)? escape
                     elif op == ir::IrOp::CALL_IND:
@@ -522,6 +664,8 @@ pub object X64Emitter:
                         self.addFixup(FixupKind::FN, asm.emitCallRel32(), inst.aux)? escape
 
                     if dst >= 0:
+                        if (abi_flags & 16) != 0:
+                            asm.emitMovqRegXmm(x64::REG_RAX, 0)
                         self.storeVRegFrom(asm, dst, x64::REG_RAX)
                     continue
 
@@ -530,6 +674,8 @@ pub object X64Emitter:
                         self.loadVRegInto(asm, inst.src1, x64::REG_RAX)
                     else:
                         asm.emitMovRegImm(x64::REG_RAX, 0)
+                    if func_entry.returns_float:
+                        asm.emitMovqXmmReg(0, x64::REG_RAX)
                     self.emitEpilogue(asm)
                     continue
 

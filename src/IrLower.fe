@@ -56,6 +56,7 @@ pub object IrLowerer:
                 while fd != null:
                     val pcnt = fd.param_count + (fd.has_sret ? 1 : 0)
                     fd.ir_id = self.program.addFunction(self.qualifiedName(m, fd.name), pcnt)
+                    self.configureFunctionAbi(fd)
                     fd = fd.next
                 var sd = m.structs
                 while sd != null:
@@ -65,6 +66,7 @@ pub object IrLowerer:
                             val pcnt = md.param_count + (md.has_sret ? 1 : 0)
                             val mname = str::joinWithSeparator(sd.name, "::", md.name)
                             md.ir_id = self.program.addFunction(self.qualifiedName(m, mname), pcnt)
+                            self.configureFunctionAbi(md)
                             md = md.method_next
                     sd = sd.next
                 m = m.next
@@ -126,10 +128,69 @@ pub object IrLowerer:
                 return name
             return str::joinWithSeparator(m.name, "::", name)
 
+        func configureFunctionAbi(var self, fd: *ast::FnDecl):
+            val ir_fn = &self.program.functions[fd.ir_id]
+            var fmask: i64 = 0
+            var slot = fd.has_sret ? 1 : 0
+            var fp = fd.params
+            while fp != null && slot < 4:
+                if ast::isFloatType(fp.ty):
+                    fmask |= 1 << slot
+                slot += 1
+                fp = fp.next
+            ir_fn.float_param_mask = fmask
+            ir_fn.returns_float    = !fd.has_sret && ast::isFloatType(fd.ret_ty)
+
+        func callAbiFlagsFromParams(start_slot: i64, params: *ast::ParamDecl, ret_ty: *ast::Type, has_sret: bool) -> i64:
+            var flags: i64 = 0
+            var slot = start_slot
+            var pd = params
+            while pd != null && slot < 4:
+                if ast::isFloatType(pd.ty):
+                    flags |= 1 << slot
+                slot += 1
+                pd = pd.next
+            if !has_sret && ast::isFloatType(ret_ty):
+                flags |= 16
+            return flags
+
+        func callAbiFlagsFromTypeList(start_slot: i64, params: *ast::TypeList, ret_ty: *ast::Type, has_sret: bool) -> i64:
+            var flags: i64 = 0
+            var slot = start_slot
+            var pt = params
+            while pt != null && slot < 4:
+                if ast::isFloatType(pt.ty):
+                    flags |= 1 << slot
+                slot += 1
+                pt = pt.next
+            if !has_sret && ast::isFloatType(ret_ty):
+                flags |= 16
+            return flags
+
+        func emitTypedLoad(var self, ptr_vreg: i64, ty: *ast::Type) -> i64:
+            val tk = ty.kind
+            if tk == ast::TypeKind::I8 || tk == ast::TypeKind::I16 || tk == ast::TypeKind::I32:
+                return self.program.emitLoadSigned(ptr_vreg, ty.size)
+            return self.program.emitLoad(ptr_vreg, ty.size)
+
+        func normalizeScalarVReg(var self, val_v: i64, ty: *ast::Type) -> i64:
+            val tk = ty.kind
+            if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32 || tk == ast::TypeKind::F32:
+                val d = self.program.newVReg()
+                self.program.emitTrunc(d, val_v, ty.size)
+                return d
+            if tk == ast::TypeKind::I8 || tk == ast::TypeKind::I16 || tk == ast::TypeKind::I32:
+                val d = self.program.newVReg()
+                self.program.emitSext(d, val_v, ty.size)
+                return d
+            return val_v
+
         func assignScalarVReg(var self, dst_v: i64, val_v: i64, ty: *ast::Type):
             val tk = ty.kind
-            if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32:
+            if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32 || tk == ast::TypeKind::F32:
                 self.program.emitTrunc(dst_v, val_v, ty.size)
+            elif tk == ast::TypeKind::I8 || tk == ast::TypeKind::I16 || tk == ast::TypeKind::I32:
+                self.program.emitSext(dst_v, val_v, ty.size)
             else:
                 self.program.emitMov(dst_v, val_v)
 
@@ -169,14 +230,14 @@ pub object IrLowerer:
                 val vv = self.program.newVReg()
                 vs.ir_vreg         = vv
                 vs.ir_local_offset = -1
-                self.assignScalarVReg(vv, self.program.emitLoad(v_src_ptr, vs.ty.size), vs.ty)
+                self.assignScalarVReg(vv, self.emitTypedLoad(v_src_ptr, vs.ty), vs.ty)
             else:
                 val off = self.program.allocateStack(vs.ty.size)
                 vs.ir_vreg         = -1
                 vs.ir_local_offset = off
                 val v_da = self.program.emitAddrLocal(off)
                 if ast::isScalarType(vs.ty):
-                    self.program.emitStore(v_da, self.program.emitLoad(v_src_ptr, vs.ty.size), vs.ty.size)
+                    self.program.emitStore(v_da, self.emitTypedLoad(v_src_ptr, vs.ty), vs.ty.size)
                 else:
                     self.program.emitCopy(v_da, v_src_ptr, vs.ty.size)
 
@@ -220,7 +281,7 @@ pub object IrLowerer:
                 var pf = pat.pat_fields
                 while pf != null:
                     if pf.kind == ast::PatKind::INT || pf.kind == ast::PatKind::BOOL:
-                        val v_fv = self.program.emitLoad(self.program.emitAddImm(v_ptr, pf.field_offset), pf.field_ty.size)
+                        val v_fv = self.emitTypedLoad(self.program.emitAddImm(v_ptr, pf.field_offset), pf.field_ty)
                         val v_pe = self.program.emitCmp(ir::IrCondition::EQ, v_fv, self.program.emitConst(pf.int_val))
                         self.program.emitBrZ(v_pe, lbl_next)
                     elif pf.kind == ast::PatKind::VAR:
@@ -233,7 +294,7 @@ pub object IrLowerer:
             val k = ex.kind
             val ty = ex.ty
 
-            if k == ast::ExprKind::INT || k == ast::ExprKind::BOOL || k == ast::ExprKind::SIZEOF:
+            if k == ast::ExprKind::INT || k == ast::ExprKind::FLOAT || k == ast::ExprKind::BOOL || k == ast::ExprKind::SIZEOF:
                 return self.program.emitConst(ex.int_val)
 
             if k == ast::ExprKind::NULL:
@@ -293,11 +354,11 @@ pub object IrLowerer:
                         return snap
                     return vs.ir_vreg
                 val v_addr = self.genAddr(ex)
-                return ast::isScalarType(ty) ? self.program.emitLoad(v_addr, ty.size) : v_addr
+                return ast::isScalarType(ty) ? self.emitTypedLoad(v_addr, ty) : v_addr
 
             if k == ast::ExprKind::INDEX || k == ast::ExprKind::FIELD:
                 val v_addr = self.genAddr(ex)
-                return ast::isScalarType(ty) ? self.program.emitLoad(v_addr, ty.size) : v_addr
+                return ast::isScalarType(ty) ? self.emitTypedLoad(v_addr, ty) : v_addr
 
             if k == ast::ExprKind::UNARY:
                 val uop = ex.op
@@ -305,26 +366,45 @@ pub object IrLowerer:
                     return self.genAddr(ex.lhs)
                 if uop == lex::TokenKind::STAR:
                     val v_ptr = self.genExpr(ex.lhs)
-                    return ast::isScalarType(ty) ? self.program.emitLoad(v_ptr, ty.size) : v_ptr
+                    return ast::isScalarType(ty) ? self.emitTypedLoad(v_ptr, ty) : v_ptr
                 val v = self.genExpr(ex.lhs)
                 if uop == lex::TokenKind::MINUS:
-                    return self.program.emitUnOp(ir::IrOp::NEG, v)
+                    if ty.kind == ast::TypeKind::F32:
+                        return self.program.emitUnOp(ir::IrOp::F32_NEG, v)
+                    if ast::isFloatType(ty):
+                        return self.program.emitUnOp(ir::IrOp::F64_NEG, v)
+                    return self.normalizeScalarVReg(self.program.emitUnOp(ir::IrOp::NEG, v), ty)
                 if uop == lex::TokenKind::TILDE:
-                    return self.program.emitUnOp(ir::IrOp::NOT, v)
+                    return self.normalizeScalarVReg(self.program.emitUnOp(ir::IrOp::NOT, v), ty)
                 if uop == lex::TokenKind::BANG:
                     return self.program.emitUnOp(ir::IrOp::LNOT, v)
                 return v
 
             if k == ast::ExprKind::CAST:
                 val v = self.genExpr(ex.lhs)
-                val tk = ty.kind
+                val from_ty = ex.lhs.ty
+                val from_k  = from_ty.kind
+                val tk      = ty.kind
+                val from_f  = ast::isFloatType(from_ty)
+                val to_f    = ast::isFloatType(ty)
+                if from_f && to_f:
+                    if from_k == ast::TypeKind::F32 && tk != ast::TypeKind::F32:
+                        return self.program.emitUnOp(ir::IrOp::F32_TO_F64, v)
+                    if from_k != ast::TypeKind::F32 && tk == ast::TypeKind::F32:
+                        return self.program.emitUnOp(ir::IrOp::F64_TO_F32, v)
+                    return v
+                if !from_f && to_f:
+                    if from_k == ast::TypeKind::U64:
+                        return self.program.emitUnOp(tk == ast::TypeKind::F32 ? ir::IrOp::U64_TO_F32 : ir::IrOp::U64_TO_F64, v)
+                    return self.program.emitUnOp(tk == ast::TypeKind::F32 ? ir::IrOp::I64_TO_F32 : ir::IrOp::I64_TO_F64, v)
+                if from_f && !to_f:
+                    if tk == ast::TypeKind::U64:
+                        return self.program.emitUnOp(from_k == ast::TypeKind::F32 ? ir::IrOp::F32_TO_U64 : ir::IrOp::F64_TO_U64, v)
+                    val iv = self.program.emitUnOp(from_k == ast::TypeKind::F32 ? ir::IrOp::F32_TO_I64 : ir::IrOp::F64_TO_I64, v)
+                    return self.normalizeScalarVReg(iv, ty)
                 if tk == ast::TypeKind::BOOL:
                     return self.program.emitUnOp(ir::IrOp::TO_BOOL, v)
-                if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32:
-                    val d = self.program.newVReg()
-                    self.program.emitTrunc(d, v, ty.size)
-                    return d
-                return v
+                return self.normalizeScalarVReg(v, ty)
 
             if k == ast::ExprKind::BINARY:
                 val bop = ex.op
@@ -355,12 +435,21 @@ pub object IrLowerer:
                 val v1 = self.genExpr(ex.lhs)
                 val v2 = self.genExpr(ex.rhs)
 
-                if bop == lex::TokenKind::EQ:
-                    return self.program.emitCmp(ir::IrCondition::EQ, v1, v2)
-                if bop == lex::TokenKind::NE:
-                    return self.program.emitCmp(ir::IrCondition::NE, v1, v2)
-
-                if bop == lex::TokenKind::LT || bop == lex::TokenKind::LE || bop == lex::TokenKind::GT || bop == lex::TokenKind::GE:
+                if bop == lex::TokenKind::EQ || bop == lex::TokenKind::NE || bop == lex::TokenKind::LT || bop == lex::TokenKind::LE || bop == lex::TokenKind::GT || bop == lex::TokenKind::GE:
+                    if ex.cmp_ty != null && ast::isFloatType(ex.cmp_ty):
+                        val is_f32 = ex.cmp_ty.kind == ast::TypeKind::F32
+                        val fcond = match bop:
+                            lex::TokenKind::EQ => ir::IrCondition::EQ
+                            lex::TokenKind::NE => ir::IrCondition::NE
+                            lex::TokenKind::LT => ir::IrCondition::LT
+                            lex::TokenKind::LE => ir::IrCondition::LE
+                            lex::TokenKind::GT => ir::IrCondition::GT
+                            _                  => ir::IrCondition::GE
+                        return self.program.emitFloatCmp(is_f32, fcond, v1, v2)
+                    if bop == lex::TokenKind::EQ:
+                        return self.program.emitCmp(ir::IrCondition::EQ, v1, v2)
+                    if bop == lex::TokenKind::NE:
+                        return self.program.emitCmp(ir::IrCondition::NE, v1, v2)
                     val is_s = ast::isSignedType(ex.cmp_ty)
                     if bop == lex::TokenKind::LT:
                         return self.program.emitCmp(is_s ? ir::IrCondition::LT : ir::IrCondition::ULT, v1, v2)
@@ -369,6 +458,15 @@ pub object IrLowerer:
                     if bop == lex::TokenKind::GT:
                         return self.program.emitCmp(is_s ? ir::IrCondition::GT : ir::IrCondition::UGT, v1, v2)
                     return self.program.emitCmp(is_s ? ir::IrCondition::GE : ir::IrCondition::UGE, v1, v2)
+
+                if ast::isFloatType(ty):
+                    val is_f32 = ty.kind == ast::TypeKind::F32
+                    val fop = match bop:
+                        lex::TokenKind::PLUS  => is_f32 ? ir::IrOp::F32_ADD : ir::IrOp::F64_ADD
+                        lex::TokenKind::MINUS => is_f32 ? ir::IrOp::F32_SUB : ir::IrOp::F64_SUB
+                        lex::TokenKind::STAR  => is_f32 ? ir::IrOp::F32_MUL : ir::IrOp::F64_MUL
+                        _                     => is_f32 ? ir::IrOp::F32_DIV : ir::IrOp::F64_DIV
+                    return self.program.emitBinOp(fop, v1, v2)
 
                 val res_s = ast::isSignedType(ty)
                 val op = match bop:
@@ -383,13 +481,7 @@ pub object IrLowerer:
                     lex::TokenKind::SHL     => ir::IrOp::SHL
                     _                       => res_s ? ir::IrOp::SAR : ir::IrOp::SHR
                 val v_r = self.program.emitBinOp(op, v1, v2)
-
-                val rtk = ty.kind
-                if rtk == ast::TypeKind::U8 || rtk == ast::TypeKind::U16 || rtk == ast::TypeKind::U32:
-                    val d = self.program.newVReg()
-                    self.program.emitTrunc(d, v_r, ty.size)
-                    return d
-                return v_r
+                return self.normalizeScalarVReg(v_r, ty)
 
             if k == ast::ExprKind::CALL:
                 val argc = ex.int_val
@@ -412,11 +504,13 @@ pub object IrLowerer:
                 val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
                 if ex.sym_kind == ast::SymKind::EXTERN:
                     val xd = ex.sym_ptr cast *ast::ExternDecl
-                    self.program.emitCall(true, xd.ir_id, dst_v, arg_buf, total)
+                    val abi = IrLowerer::callAbiFlagsFromParams(0, xd.params, xd.ret_ty, false)
+                    self.program.emitCallAbi(true, xd.ir_id, dst_v, arg_buf, total, abi)
                 else:
                     val fd = ex.sym_ptr cast *ast::FnDecl
-                    self.program.emitCall(false, fd.ir_id, dst_v, arg_buf, total)
-                return dst_v
+                    val abi = IrLowerer::callAbiFlagsFromParams(has_sret ? 1 : 0, fd.params, fd.ret_ty, has_sret)
+                    self.program.emitCallAbi(false, fd.ir_id, dst_v, arg_buf, total, abi)
+                return (!has_sret && dst_v >= 0) ? self.normalizeScalarVReg(dst_v, ty) : dst_v
 
             if k == ast::ExprKind::CALL_INDIRECT:
                 val argc = ex.int_val
@@ -435,8 +529,9 @@ pub object IrLowerer:
                     idx += 1
                     arg = arg.next
                 val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
-                self.program.emitCallInd(v_fn, dst_v, arg_buf, total)
-                return dst_v
+                val abi = IrLowerer::callAbiFlagsFromTypeList(has_sret ? 1 : 0, ex.extra.ty.fn_params, ty, has_sret)
+                self.program.emitCallIndAbi(v_fn, dst_v, arg_buf, total, abi)
+                return (!has_sret && dst_v >= 0) ? self.normalizeScalarVReg(dst_v, ty) : dst_v
 
             if k == ast::ExprKind::BOX_IFACE:
                 val vt = ex.sym_ptr cast *ast::VTableDecl
@@ -472,8 +567,9 @@ pub object IrLowerer:
                     idx += 1
                     arg = arg.next
                 val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
-                self.program.emitCallInd(v_fn, dst_v, arg_buf, total)
-                return dst_v
+                val abi = IrLowerer::callAbiFlagsFromParams((has_sret ? 1 : 0) + 1, im.params, ty, has_sret)
+                self.program.emitCallIndAbi(v_fn, dst_v, arg_buf, total, abi)
+                return (!has_sret && dst_v >= 0) ? self.normalizeScalarVReg(dst_v, ty) : dst_v
 
             if k == ast::ExprKind::TRY_ESCAPE:
                 val res_ty    = ex.lhs.ty
@@ -498,7 +594,7 @@ pub object IrLowerer:
                         self.program.emitStore(self.program.emitAddImm(v_dst, 8), v_vt, 8)
                         self.program.emitRet(self.sret_vreg)
                     else:
-                        val v_ev = ast::isScalarType(err_ty) ? self.program.emitLoad(v_err_src, err_ty.size) : v_err_src
+                        val v_ev = ast::isScalarType(err_ty) ? self.emitTypedLoad(v_err_src, err_ty) : v_err_src
                         self.emitEscapeVal(v_ev, outer_ret)
                 else:
                     if ex.sym_ptr != null:
@@ -511,7 +607,7 @@ pub object IrLowerer:
                     return -1
                 val v_ok_src = self.program.emitAddImm(v_res_ptr, 8)
                 if ast::isScalarType(ok_ty):
-                    return self.program.emitLoad(v_ok_src, ok_ty.size)
+                    return self.emitTypedLoad(v_ok_src, ok_ty)
                 val v_ok_slot = self.program.emitAddrLocal(self.program.allocateStack(ok_ty.size))
                 self.program.emitCopy(v_ok_slot, v_ok_src, ok_ty.size)
                 return v_ok_slot
@@ -537,7 +633,7 @@ pub object IrLowerer:
                     if is_agg:
                         self.program.emitCopy(v_out, v_ok_src, ok_ty.size)
                     else:
-                        self.program.emitMov(v_out, self.program.emitLoad(v_ok_src, ok_ty.size))
+                        self.program.emitMov(v_out, self.emitTypedLoad(v_ok_src, ok_ty))
                 self.program.emitJmp(lbl_end)
 
                 self.program.emitLabel(lbl_err)
@@ -630,14 +726,14 @@ pub object IrLowerer:
                         if arm.inner_pat != null:
                             val v_pay = self.program.emitAddImm(v_scrut_ptr, 8)
                             val ok_t  = scrut_ty.ok_ty
-                            val v_okv = ast::isScalarType(ok_t) ? self.program.emitLoad(v_pay, ok_t.size) : -1
+                            val v_okv = ast::isScalarType(ok_t) ? self.emitTypedLoad(v_pay, ok_t) : -1
                             self.genSubPat(arm.inner_pat, ok_t, v_okv, v_pay, lbl_next)
                     elif pk == ast::PatKind::RESULT_ERR:
                         val v_tag = self.program.emitLoad(v_scrut_ptr, 8)
                         self.program.emitBrZ(v_tag, lbl_next)
                         val v_pay  = self.program.emitAddImm(v_scrut_ptr, 8)
                         val err_t  = scrut_ty.err_ty
-                        val v_errv = ast::isScalarType(err_t) ? self.program.emitLoad(v_pay, err_t.size) : -1
+                        val v_errv = ast::isScalarType(err_t) ? self.emitTypedLoad(v_pay, err_t) : -1
                         self.genSubPat(arm.inner_pat, err_t, v_errv, v_pay, lbl_next)
                     else:
                         self.genSubPat(arm, scrut_ty, v_scrut_val, v_scrut_ptr, lbl_next)
@@ -661,6 +757,13 @@ pub object IrLowerer:
             return -1
 
         func compoundIrOp(op: lex::TokenKind, ty: *ast::Type) -> ir::IrOp:
+            if ast::isFloatType(ty):
+                val is_f32 = ty.kind == ast::TypeKind::F32
+                return match op:
+                    lex::TokenKind::PLUS_EQ  => is_f32 ? ir::IrOp::F32_ADD : ir::IrOp::F64_ADD
+                    lex::TokenKind::MINUS_EQ => is_f32 ? ir::IrOp::F32_SUB : ir::IrOp::F64_SUB
+                    lex::TokenKind::STAR_EQ  => is_f32 ? ir::IrOp::F32_MUL : ir::IrOp::F64_MUL
+                    _                        => is_f32 ? ir::IrOp::F32_DIV : ir::IrOp::F64_DIV
             val is_s = ast::isSignedType(ty)
             return match op:
                 lex::TokenKind::PLUS_EQ    => ir::IrOp::ADD
@@ -721,7 +824,7 @@ pub object IrLowerer:
                     else:
                         self.program.emitCopy(v_addr, v_val, lty.size)
                 else:
-                    val v_old = self.program.emitLoad(v_addr, lty.size)
+                    val v_old = self.emitTypedLoad(v_addr, lty)
                     val v_rhs = self.genExpr(st.expr)
                     val v_new = self.program.emitBinOp(IrLowerer::compoundIrOp(st.op, lty), v_old, v_rhs)
                     self.program.emitStore(v_addr, v_new, lty.size)
@@ -777,7 +880,7 @@ pub object IrLowerer:
                 lp.break_label    = lbl_end
 
                 self.program.emitLabel(lbl_cond)
-                val v_cur = v_i >= 0 ? v_i : self.program.emitLoad(self.program.emitAddrLocal(i_off), ity.size)
+                val v_cur = v_i >= 0 ? v_i : self.emitTypedLoad(self.program.emitAddrLocal(i_off), ity)
                 val is_s = ast::isSignedType(ity)
                 val cc = st.is_inclusive ? (is_s ? ir::IrCondition::LE : ir::IrCondition::ULE) : (is_s ? ir::IrCondition::LT : ir::IrCondition::ULT)
                 self.program.emitBrZ(self.program.emitCmp(cc, v_cur, v_end), lbl_end)
@@ -789,7 +892,7 @@ pub object IrLowerer:
                     self.assignScalarVReg(v_i, self.program.emitAddImm(v_i, 1), ity)
                 else:
                     val v_a2 = self.program.emitAddrLocal(i_off)
-                    self.program.emitStore(v_a2, self.program.emitAddImm(self.program.emitLoad(v_a2, ity.size), 1), ity.size)
+                    self.program.emitStore(v_a2, self.program.emitAddImm(self.emitTypedLoad(v_a2, ity), 1), ity.size)
                 self.program.emitJmp(lbl_cond)
                 self.program.emitLabel(lbl_end)
 
@@ -861,9 +964,13 @@ pub object IrLowerer:
                 val pv = param_vregs[pi]
                 if ast::isScalarType(fp.ty) && !vs.is_addr_taken:
                     val tk = fp.ty.kind
-                    if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32:
+                    if tk == ast::TypeKind::U8 || tk == ast::TypeKind::U16 || tk == ast::TypeKind::U32 || tk == ast::TypeKind::F32:
                         val cv = self.program.newVReg()
                         self.program.emitTrunc(cv, pv, fp.ty.size)
+                        vs.ir_vreg = cv
+                    elif tk == ast::TypeKind::I8 || tk == ast::TypeKind::I16 || tk == ast::TypeKind::I32:
+                        val cv = self.program.newVReg()
+                        self.program.emitSext(cv, pv, fp.ty.size)
                         vs.ir_vreg = cv
                     else:
                         vs.ir_vreg = pv

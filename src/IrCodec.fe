@@ -61,7 +61,12 @@ pub object IrWriter:
                 buffer.writeCString("fn @f"); buffer.writeI64Decimal(func_entry.id); buffer.writeByte(' ')
                 IrWriter::writeEscapedBytes(&buffer, func_entry.name, str::length(func_entry.name))
                 buffer.writeCString(" (params="); buffer.writeI64Decimal(func_entry.param_count)
-                buffer.writeCString(", stack="); buffer.writeI64Decimal(func_entry.stack_bytes); buffer.writeCString(") {\n")
+                buffer.writeCString(", stack="); buffer.writeI64Decimal(func_entry.stack_bytes)
+                if func_entry.float_param_mask != 0:
+                    buffer.writeCString(", fparams="); buffer.writeI64Decimal(func_entry.float_param_mask)
+                if func_entry.returns_float:
+                    buffer.writeCString(", fret=1")
+                buffer.writeCString(") {\n")
                 for inst_idx in 0..func_entry.inst_count:
                     IrWriter::writeInstruction(&buffer, program, &program.instructions[func_entry.inst_start + inst_idx])
                 buffer.writeCString("}\n\n")
@@ -154,6 +159,8 @@ pub object IrWriter:
                     buffer.writeCString("addr_vtable @vt"); buffer.writeI64Decimal(inst.aux)
                 ir::IrOp::LOAD =>
                     buffer.writeCString("load"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::LOADS =>
+                    buffer.writeCString("loads"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
                 ir::IrOp::STORE =>
                     buffer.writeCString("store"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' ')
                     IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
@@ -174,9 +181,41 @@ pub object IrWriter:
                     buffer.writeCString("tobool "); IrWriter::writeVReg(buffer, inst.src1)
                 ir::IrOp::TRUNC =>
                     buffer.writeCString("trunc"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::SEXT =>
+                    buffer.writeCString("sext"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
                 ir::IrOp::CMP =>
                     buffer.writeCString("cmp_"); buffer.writeCString(IrWriter::conditionName(inst.aux)); buffer.writeByte(' ')
                     IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::F32_CMP =>
+                    buffer.writeCString("f32_cmp_"); buffer.writeCString(IrWriter::conditionName(inst.aux)); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::F64_CMP =>
+                    buffer.writeCString("f64_cmp_"); buffer.writeCString(IrWriter::conditionName(inst.aux)); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::F32_NEG =>
+                    buffer.writeCString("f32_neg "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F64_NEG =>
+                    buffer.writeCString("f64_neg "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F32_TO_F64 =>
+                    buffer.writeCString("f32_to_f64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F64_TO_F32 =>
+                    buffer.writeCString("f64_to_f32 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::I64_TO_F32 =>
+                    buffer.writeCString("i64_to_f32 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::I64_TO_F64 =>
+                    buffer.writeCString("i64_to_f64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::U64_TO_F32 =>
+                    buffer.writeCString("u64_to_f32 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::U64_TO_F64 =>
+                    buffer.writeCString("u64_to_f64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F32_TO_I64 =>
+                    buffer.writeCString("f32_to_i64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F64_TO_I64 =>
+                    buffer.writeCString("f64_to_i64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F32_TO_U64 =>
+                    buffer.writeCString("f32_to_u64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::F64_TO_U64 =>
+                    buffer.writeCString("f64_to_u64 "); IrWriter::writeVReg(buffer, inst.src1)
                 ir::IrOp::JMP =>
                     buffer.writeCString("jmp L"); buffer.writeI64Decimal(inst.aux)
                 ir::IrOp::BRZ =>
@@ -190,6 +229,8 @@ pub object IrWriter:
                             buffer.writeCString(", ")
                         IrWriter::writeVReg(buffer, program.call_args[inst.arg_start + arg_idx])
                     buffer.writeByte(')')
+                    if inst.imm != 0:
+                        buffer.writeCString(" abi="); buffer.writeI64Decimal(inst.imm)
                 ir::IrOp::CALL_EXT =>
                     buffer.writeCString("call_ext @e"); buffer.writeI64Decimal(inst.aux); buffer.writeByte('(')
                     for arg_idx in 0..inst.arg_count:
@@ -197,6 +238,8 @@ pub object IrWriter:
                             buffer.writeCString(", ")
                         IrWriter::writeVReg(buffer, program.call_args[inst.arg_start + arg_idx])
                     buffer.writeByte(')')
+                    if inst.imm != 0:
+                        buffer.writeCString(" abi="); buffer.writeI64Decimal(inst.imm)
                 ir::IrOp::CALL_IND =>
                     buffer.writeCString("call_ind "); IrWriter::writeVReg(buffer, inst.src1); buffer.writeByte('(')
                     for arg_idx in 0..inst.arg_count:
@@ -204,23 +247,33 @@ pub object IrWriter:
                             buffer.writeCString(", ")
                         IrWriter::writeVReg(buffer, program.call_args[inst.arg_start + arg_idx])
                     buffer.writeByte(')')
+                    if inst.imm != 0:
+                        buffer.writeCString(" abi="); buffer.writeI64Decimal(inst.imm)
                 ir::IrOp::RET =>
                     buffer.writeCString("ret "); IrWriter::writeVReg(buffer, inst.src1)
                 _ =>
                     val mnemonic = match op:
-                        ir::IrOp::ADD  => "add "
-                        ir::IrOp::SUB  => "sub "
-                        ir::IrOp::MUL  => "mul "
-                        ir::IrOp::IDIV => "idiv "
-                        ir::IrOp::IMOD => "imod "
-                        ir::IrOp::UDIV => "udiv "
-                        ir::IrOp::UMOD => "umod "
-                        ir::IrOp::AND  => "and "
-                        ir::IrOp::OR   => "or "
-                        ir::IrOp::XOR  => "xor "
-                        ir::IrOp::SHL  => "shl "
-                        ir::IrOp::SHR  => "shr "
-                        _              => "sar "
+                        ir::IrOp::ADD     => "add "
+                        ir::IrOp::SUB     => "sub "
+                        ir::IrOp::MUL     => "mul "
+                        ir::IrOp::IDIV    => "idiv "
+                        ir::IrOp::IMOD    => "imod "
+                        ir::IrOp::UDIV    => "udiv "
+                        ir::IrOp::UMOD    => "umod "
+                        ir::IrOp::AND     => "and "
+                        ir::IrOp::OR      => "or "
+                        ir::IrOp::XOR     => "xor "
+                        ir::IrOp::SHL     => "shl "
+                        ir::IrOp::SHR     => "shr "
+                        ir::IrOp::F32_ADD => "f32_add "
+                        ir::IrOp::F32_SUB => "f32_sub "
+                        ir::IrOp::F32_MUL => "f32_mul "
+                        ir::IrOp::F32_DIV => "f32_div "
+                        ir::IrOp::F64_ADD => "f64_add "
+                        ir::IrOp::F64_SUB => "f64_sub "
+                        ir::IrOp::F64_MUL => "f64_mul "
+                        ir::IrOp::F64_DIV => "f64_div "
+                        _                 => "sar "
                     buffer.writeCString(mnemonic)
                     IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
 
@@ -355,6 +408,8 @@ pub object IrReader:
                     self.expectChar('(')? escape
                     var param_count: i64 = 0
                     var stack_bytes: i64 = 0
+                    var float_param_mask: i64 = 0
+                    var returns_float = false
                     self.skipWhitespace()
                     if self.peekByte() != ')':
                         while true:
@@ -365,6 +420,10 @@ pub object IrReader:
                                 param_count = attr_val
                             elif str::equals(attr_key, "stack"):
                                 stack_bytes = attr_val
+                            elif str::equals(attr_key, "fparams"):
+                                float_param_mask = attr_val
+                            elif str::equals(attr_key, "fret"):
+                                returns_float = attr_val != 0
                             else:
                                 escape self.makeError("unknown fn attribute in .fir file")
                             self.skipWhitespace()
@@ -376,10 +435,12 @@ pub object IrReader:
                     self.expectChar('{')? escape
 
                     val func_entry = &self.program.functions[id]
-                    func_entry.id          = id
-                    func_entry.name        = fn_name
-                    func_entry.param_count = param_count
-                    func_entry.stack_bytes = stack_bytes
+                    func_entry.id               = id
+                    func_entry.name             = fn_name
+                    func_entry.param_count      = param_count
+                    func_entry.float_param_mask = float_param_mask
+                    func_entry.returns_float    = returns_float
+                    func_entry.stack_bytes      = stack_bytes
                     func_entry.vreg_count  = 0
                     func_entry.label_count = 0
                     func_entry.text_offset = 0
@@ -573,6 +634,16 @@ pub object IrReader:
                 self.program.current_function.label_count = label_id + 1
             return label_id
 
+        func readOptionalCallAbi(var self) -> i64 ! diag::CompilerError:
+            self.skipHorizontalWhitespace()
+            if self.peekByte() == 'a':
+                val key = self.readIdentifier()? escape
+                if !str::equals(key, "abi"):
+                    escape self.makeError("expected 'abi=' attribute after call")
+                self.expectChar('=')? escape
+                return self.readI64()? escape
+            return 0
+
         func parseCallArgs(var self, is_extern: bool, dst: i64) -> void ! diag::CompilerError:
             val target_id = self.readAtId(is_extern ? 'e' : 'f')? escape
             self.expectChar('(')? escape
@@ -589,7 +660,8 @@ pub object IrReader:
                     else:
                         break
             self.expectChar(')')? escape
-            self.program.emitCall(is_extern, target_id, dst, args, arg_count)
+            val abi_flags = self.readOptionalCallAbi()? escape
+            self.program.emitCallAbi(is_extern, target_id, dst, args, arg_count, abi_flags)
             return
 
         func parseCallInd(var self, dst: i64) -> void ! diag::CompilerError:
@@ -608,7 +680,8 @@ pub object IrReader:
                     else:
                         break
             self.expectChar(')')? escape
-            self.program.emitCallInd(fn_vreg, dst, args, arg_count)
+            val abi_flags = self.readOptionalCallAbi()? escape
+            self.program.emitCallIndAbi(fn_vreg, dst, args, arg_count, abi_flags)
             return
 
         func parseInstruction(var self) -> void ! diag::CompilerError:
@@ -655,21 +728,55 @@ pub object IrReader:
                     self.program.emitRaw(ir::IrOp::ADDR_VTABLE, dst, -1, -1, 0, self.readVTableId()? escape); return
                 if str::equals(op_name, "load1") || str::equals(op_name, "load2") || str::equals(op_name, "load4") || str::equals(op_name, "load8"):
                     self.program.emitRaw(ir::IrOp::LOAD, dst, self.readVReg()? escape, -1, 0, (op_name[4] - '0') cast i64); return
+                if str::equals(op_name, "loads1") || str::equals(op_name, "loads2") || str::equals(op_name, "loads4"):
+                    self.program.emitRaw(ir::IrOp::LOADS, dst, self.readVReg()? escape, -1, 0, (op_name[5] - '0') cast i64); return
                 if str::equals(op_name, "trunc1") || str::equals(op_name, "trunc2") || str::equals(op_name, "trunc4"):
                     self.program.emitRaw(ir::IrOp::TRUNC, dst, self.readVReg()? escape, -1, 0, (op_name[5] - '0') cast i64); return
+                if str::equals(op_name, "sext1") || str::equals(op_name, "sext2") || str::equals(op_name, "sext4"):
+                    self.program.emitRaw(ir::IrOp::SEXT, dst, self.readVReg()? escape, -1, 0, (op_name[4] - '0') cast i64); return
                 if str::equals(op_name, "add_imm"):
                     val src1 = self.readVReg()? escape
                     self.expectChar(',')? escape
                     self.program.emitRaw(ir::IrOp::ADD_IMM, dst, src1, -1, self.readI64()? escape, 0); return
-                if str::equals(op_name, "neg") || str::equals(op_name, "not") || str::equals(op_name, "lnot") || str::equals(op_name, "tobool"):
+                if (str::equals(op_name, "neg") || str::equals(op_name, "not") || str::equals(op_name, "lnot") || str::equals(op_name, "tobool") ||
+                    str::equals(op_name, "f32_neg") || str::equals(op_name, "f64_neg") ||
+                    str::equals(op_name, "f32_to_f64") || str::equals(op_name, "f64_to_f32") ||
+                    str::equals(op_name, "i64_to_f32") || str::equals(op_name, "i64_to_f64") ||
+                    str::equals(op_name, "u64_to_f32") || str::equals(op_name, "u64_to_f64") ||
+                    str::equals(op_name, "f32_to_i64") || str::equals(op_name, "f64_to_i64") ||
+                    str::equals(op_name, "f32_to_u64") || str::equals(op_name, "f64_to_u64")):
                     val src1 = self.readVReg()? escape
                     var op = ir::IrOp::NEG
                     if str::equals(op_name, "not"):
                         op = ir::IrOp::NOT
-                    if str::equals(op_name, "lnot"):
+                    elif str::equals(op_name, "lnot"):
                         op = ir::IrOp::LNOT
-                    if str::equals(op_name, "tobool"):
+                    elif str::equals(op_name, "tobool"):
                         op = ir::IrOp::TO_BOOL
+                    elif str::equals(op_name, "f32_neg"):
+                        op = ir::IrOp::F32_NEG
+                    elif str::equals(op_name, "f64_neg"):
+                        op = ir::IrOp::F64_NEG
+                    elif str::equals(op_name, "f32_to_f64"):
+                        op = ir::IrOp::F32_TO_F64
+                    elif str::equals(op_name, "f64_to_f32"):
+                        op = ir::IrOp::F64_TO_F32
+                    elif str::equals(op_name, "i64_to_f32"):
+                        op = ir::IrOp::I64_TO_F32
+                    elif str::equals(op_name, "i64_to_f64"):
+                        op = ir::IrOp::I64_TO_F64
+                    elif str::equals(op_name, "u64_to_f32"):
+                        op = ir::IrOp::U64_TO_F32
+                    elif str::equals(op_name, "u64_to_f64"):
+                        op = ir::IrOp::U64_TO_F64
+                    elif str::equals(op_name, "f32_to_i64"):
+                        op = ir::IrOp::F32_TO_I64
+                    elif str::equals(op_name, "f64_to_i64"):
+                        op = ir::IrOp::F64_TO_I64
+                    elif str::equals(op_name, "f32_to_u64"):
+                        op = ir::IrOp::F32_TO_U64
+                    elif str::equals(op_name, "f64_to_u64"):
+                        op = ir::IrOp::F64_TO_U64
                     self.program.emitRaw(op, dst, src1, -1, 0, 0); return
                 if str::equals(op_name, "call"):
                     self.parseCallArgs(false, dst)? escape; return
@@ -677,6 +784,29 @@ pub object IrReader:
                     self.parseCallArgs(true, dst)? escape; return
                 if str::equals(op_name, "call_ind"):
                     self.parseCallInd(dst)? escape; return
+
+                if str::startsWith(op_name, "f32_cmp_") || str::startsWith(op_name, "f64_cmp_"):
+                    val is_f32 = op_name[1] == '3'
+                    val src1 = self.readVReg()? escape
+                    self.expectChar(',')? escape
+                    val src2 = self.readVReg()? escape
+                    val suffix = &op_name[8]
+                    var condition = ir::IrCondition::EQ
+                    if str::equals(suffix, "eq"):
+                        condition = ir::IrCondition::EQ
+                    elif str::equals(suffix, "ne"):
+                        condition = ir::IrCondition::NE
+                    elif str::equals(suffix, "lt"):
+                        condition = ir::IrCondition::LT
+                    elif str::equals(suffix, "le"):
+                        condition = ir::IrCondition::LE
+                    elif str::equals(suffix, "gt"):
+                        condition = ir::IrCondition::GT
+                    elif str::equals(suffix, "ge"):
+                        condition = ir::IrCondition::GE
+                    else:
+                        escape self.makeError("unknown float cmp condition in .fir file")
+                    self.program.emitRaw(is_f32 ? ir::IrOp::F32_CMP : ir::IrOp::F64_CMP, dst, src1, src2, 0, condition cast i64); return
 
                 if op_name[0] == 'c' && op_name[1] == 'm' && op_name[2] == 'p' && op_name[3] == '_':
                     val src1 = self.readVReg()? escape
@@ -736,7 +866,23 @@ pub object IrReader:
                 if str::equals(op_name, "shr"):
                     self.program.emitRaw(ir::IrOp::SHR,  dst, src1, src2, 0, 0); return
                 if str::equals(op_name, "sar"):
-                    self.program.emitRaw(ir::IrOp::SAR,  dst, src1, src2, 0, 0); return
+                    self.program.emitRaw(ir::IrOp::SAR,     dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f32_add"):
+                    self.program.emitRaw(ir::IrOp::F32_ADD, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f32_sub"):
+                    self.program.emitRaw(ir::IrOp::F32_SUB, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f32_mul"):
+                    self.program.emitRaw(ir::IrOp::F32_MUL, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f32_div"):
+                    self.program.emitRaw(ir::IrOp::F32_DIV, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f64_add"):
+                    self.program.emitRaw(ir::IrOp::F64_ADD, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f64_sub"):
+                    self.program.emitRaw(ir::IrOp::F64_SUB, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f64_mul"):
+                    self.program.emitRaw(ir::IrOp::F64_MUL, dst, src1, src2, 0, 0); return
+                if str::equals(op_name, "f64_div"):
+                    self.program.emitRaw(ir::IrOp::F64_DIV, dst, src1, src2, 0, 0); return
                 escape self.makeError("unknown IR opcode in .fir file")
 
             if str::equals(first, "store1") || str::equals(first, "store2") || str::equals(first, "store4") || str::equals(first, "store8"):

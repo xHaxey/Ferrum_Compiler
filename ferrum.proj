@@ -87,6 +87,11 @@ tests:
         exit: 42
         ir_roundtrip: true
 
+    test "15_numeric_types":
+        src: "tests/15_numeric_types.fe"
+        exit: 42
+        ir_roundtrip: true
+
     test "err_immutable":
         src: "tests/err_immutable.fe"
         expect_error: "immutable"
@@ -176,3 +181,15 @@ tests:
         expect_error: "if condition must have type bool"
         expect_error: "cannot assign to immutable variable"
         expect_error: "returning an error type"
+
+    test "err_float_bitwise":
+        src: "tests/err_float_bitwise.fe"
+        expect_error: "require integer types"
+
+    test "err_float_ptr_cast":
+        src: "tests/err_float_ptr_cast.fe"
+        expect_error: "non-numeric type to float"
+
+    test "err_float_compound_mod":
+        src: "tests/err_float_compound_mod.fe"
+        expect_error: "bitwise/modulo compound assignment requires integer target"

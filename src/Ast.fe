@@ -8,11 +8,16 @@ import compiler::pe64Writer as pe64
 pub enum TypeKind:
     VOID
     BOOL
+    I8
+    I16
+    I32
+    I64
     U8
     U16
     U32
     U64
-    I64
+    F32
+    F64
     PTR
     FN_PTR
     STRUCT
@@ -21,6 +26,7 @@ pub enum TypeKind:
     ARRAY
     RESULT
     INT_LIT
+    FLOAT_LIT
     NULL
     ERROR
 
@@ -66,6 +72,7 @@ pub struct TypeRef:
 
 pub enum ExprKind:
     INT
+    FLOAT
     BOOL
     NULL
     STR
@@ -417,15 +424,288 @@ pub struct Module:
 
 pub func isIntType(ty: *Type) -> bool:
     return match ty.kind:
+        TypeKind::I8      => true
+        TypeKind::I16     => true
+        TypeKind::I32     => true
+        TypeKind::I64     => true
         TypeKind::U8      => true
         TypeKind::U16     => true
         TypeKind::U32     => true
         TypeKind::U64     => true
+        TypeKind::INT_LIT => true
+        _                 => false
+
+pub func isSignedType(ty: *Type) -> bool:
+    return match ty.kind:
+        TypeKind::I8      => true
+        TypeKind::I16     => true
+        TypeKind::I32     => true
         TypeKind::I64     => true
         TypeKind::INT_LIT => true
         _                 => false
 
-pub func isSignedType(ty: *Type) -> bool = ty.kind == TypeKind::I64 || ty.kind == TypeKind::INT_LIT
+pub func isFloatType(ty: *Type) -> bool:
+    return match ty.kind:
+        TypeKind::F32       => true
+        TypeKind::F64       => true
+        TypeKind::FLOAT_LIT => true
+        _                   => false
+
+pub func isNumericType(ty: *Type) -> bool = isIntType(ty) || isFloatType(ty)
+
+// Exact decimal-string to IEEE-754 binary32/binary64 bit-pattern converter (32-bit limbs in u64).
+const FLOAT_BIG_LIMBS: i64 = 72
+
+func bigTrim(limbs: *u64, var len: i64) -> i64:
+    while len > 0 && limbs[len - 1] == 0:
+        len -= 1
+    return len
+
+func bigMulSmall(limbs: *u64, len: i64, factor: u64) -> i64:
+    var carry: u64 = 0
+    for i in 0..len:
+        val prod = limbs[i] * factor + carry
+        limbs[i] = prod & 0xFFFFFFFF
+        carry    = prod >> 32
+    var out_len = len
+    while carry > 0 && out_len < FLOAT_BIG_LIMBS:
+        limbs[out_len] = carry & 0xFFFFFFFF
+        carry          = carry >> 32
+        out_len += 1
+    return bigTrim(limbs, out_len)
+
+func bigAddSmall(limbs: *u64, len: i64, addend: u64) -> i64:
+    var carry = addend
+    var i = 0
+    while carry > 0 && i < len:
+        val sum = limbs[i] + carry
+        limbs[i] = sum & 0xFFFFFFFF
+        carry    = sum >> 32
+        i += 1
+    var out_len = len
+    if carry > 0 && out_len < FLOAT_BIG_LIMBS:
+        limbs[out_len] = carry
+        out_len += 1
+    return bigTrim(limbs, out_len)
+
+func bigShlBits(limbs: *u64, len: i64, shift: i64) -> i64:
+    if len == 0 || shift <= 0:
+        return len
+    val limb_shift = shift >> 5
+    val bit_shift  = (shift & 31) cast u64
+    var new_len = len + limb_shift
+    if new_len >= FLOAT_BIG_LIMBS:
+        new_len = FLOAT_BIG_LIMBS - 1
+    var i = new_len - 1
+    while i >= limb_shift:
+        limbs[i] = limbs[i - limb_shift]
+        i -= 1
+    for z in 0..limb_shift:
+        if z < FLOAT_BIG_LIMBS:
+            limbs[z] = 0
+    if bit_shift > 0:
+        var carry: u64 = 0
+        for k in limb_shift..new_len:
+            val v = (limbs[k] << bit_shift) | carry
+            limbs[k] = v & 0xFFFFFFFF
+            carry    = v >> 32
+        if carry > 0 && new_len < FLOAT_BIG_LIMBS:
+            limbs[new_len] = carry
+            new_len += 1
+    return bigTrim(limbs, new_len)
+
+func bigCmp(a: *u64, a_len: i64, b: *u64, b_len: i64) -> i64:
+    if a_len != b_len:
+        return a_len < b_len ? -1 : 1
+    var i = a_len
+    while i > 0:
+        i -= 1
+        if a[i] != b[i]:
+            return a[i] < b[i] ? -1 : 1
+    return 0
+
+func bigSub(a: *u64, a_len: i64, b: *u64, b_len: i64) -> i64:
+    var borrow: u64 = 0
+    for i in 0..a_len:
+        val av = a[i]
+        val bv = (i < b_len ? b[i] : 0) + borrow
+        if av >= bv:
+            a[i]   = av - bv
+            borrow = 0
+        else:
+            a[i]   = ((1 cast u64) << 32) + av - bv
+            borrow = 1
+    return bigTrim(a, a_len)
+
+func bigBitLength(limbs: *u64, len: i64) -> i64:
+    if len <= 0:
+        return 0
+    var top = limbs[len - 1]
+    var bits = (len - 1) * 32
+    while top > 0:
+        top = top >> 1
+        bits += 1
+    return bits
+
+func bigMulPow5(limbs: *u64, var len: i64, var exp: i64) -> i64:
+    while exp >= 13:
+        len = bigMulSmall(limbs, len, 1220703125)
+        exp -= 13
+    while exp > 0:
+        len = bigMulSmall(limbs, len, 5)
+        exp -= 1
+    return len
+
+pub func parseFloatBits(text: *u8, is_f32: bool) -> i64:
+    var n_arr: [u64; 72]
+    var d_arr: [u64; 72]
+    val n = n_arr cast *u64
+    val d = d_arr cast *u64
+    for z in 0..FLOAT_BIG_LIMBS:
+        n[z] = 0
+        d[z] = 0
+    var n_len = 0
+    var sig_digits = 0
+    var dec_exp: i64 = 0
+    var seen_dot = false
+    var extra_nonzero = false
+    var pos = 0
+
+    while text[pos] != 0:
+        val ch = text[pos]
+        if ch == '_':
+            pos += 1
+            continue
+        if ch == '.':
+            seen_dot = true
+            pos += 1
+            continue
+        if ch == 'e' || ch == 'E':
+            pos += 1
+            var exp_neg = false
+            if text[pos] == '-':
+                exp_neg = true
+                pos += 1
+            elif text[pos] == '+':
+                pos += 1
+            var exp_val: i64 = 0
+            while text[pos] != 0:
+                val ec = text[pos]
+                if ec == '_':
+                    pos += 1
+                    continue
+                if ec >= '0' && ec <= '9':
+                    if exp_val < 100000:
+                        exp_val = exp_val * 10 + ((ec - '0') cast i64)
+                    pos += 1
+                else:
+                    break
+            dec_exp += exp_neg ? -exp_val : exp_val
+            break
+        if ch >= '0' && ch <= '9':
+            val digit = (ch - '0') cast u64
+            if n_len == 0 && digit == 0:
+                if seen_dot:
+                    dec_exp -= 1
+            elif sig_digits < 60:
+                n_len = bigMulSmall(n, n_len, 10)
+                n_len = bigAddSmall(n, n_len, digit)
+                sig_digits += 1
+                if seen_dot:
+                    dec_exp -= 1
+            else:
+                if digit != 0:
+                    extra_nonzero = true
+                if !seen_dot:
+                    dec_exp += 1
+            pos += 1
+        else:
+            break
+
+    if n_len == 0:
+        return 0
+
+    if extra_nonzero:
+        n_len = bigMulSmall(n, n_len, 10)
+        n_len = bigAddSmall(n, n_len, 1)
+        dec_exp -= 1
+
+    val sig_bits: i64       = is_f32 ? 24 : 53
+    val exp_bias: i64       = is_f32 ? 127 : 1023
+    val exp_max: i64        = is_f32 ? 255 : 2047
+    val min_normal_exp: i64 = is_f32 ? -126 : -1022
+    val mant_mask: u64      = is_f32 ? 0x7FFFFF : 0x000FFFFFFFFFFFFF
+    val inf_bits: i64       = ((exp_max cast u64) << ((sig_bits - 1) cast u64)) cast i64
+
+    if dec_exp > 320:
+        return inf_bits
+    if dec_exp < -350:
+        return 0
+
+    d[0] = 1
+    var d_len = 1
+    if dec_exp > 0:
+        n_len = bigMulPow5(n, n_len, dec_exp)
+    elif dec_exp < 0:
+        d_len = bigMulPow5(d, d_len, -dec_exp)
+
+    var bin_exp = dec_exp
+    val shift = bigBitLength(n, n_len) - bigBitLength(d, d_len)
+    bin_exp += shift
+    if shift > 0:
+        d_len = bigShlBits(d, d_len, shift)
+    elif shift < 0:
+        n_len = bigShlBits(n, n_len, -shift)
+
+    if bigCmp(n, n_len, d, d_len) < 0:
+        n_len = bigShlBits(n, n_len, 1)
+        bin_exp -= 1
+
+    if bin_exp >= exp_max - exp_bias:
+        return inf_bits
+
+    var biased_exp: i64 = 0
+    var extract_bits: i64 = 0
+    if bin_exp >= min_normal_exp:
+        biased_exp   = bin_exp + exp_bias
+        extract_bits = sig_bits
+    else:
+        val sub_shift = min_normal_exp - bin_exp
+        if sub_shift > sig_bits:
+            return 0
+        if sub_shift == sig_bits:
+            return bigCmp(n, n_len, d, d_len) > 0 ? 1 : 0
+        biased_exp   = 0
+        extract_bits = sig_bits - sub_shift
+
+    var q: u64 = 0
+    for bi in 0..extract_bits:
+        q = q << 1
+        if bigCmp(n, n_len, d, d_len) >= 0:
+            n_len = bigSub(n, n_len, d, d_len)
+            q = q | 1
+        n_len = bigShlBits(n, n_len, 1)
+
+    var round_bit: u64 = 0
+    if bigCmp(n, n_len, d, d_len) >= 0:
+        n_len = bigSub(n, n_len, d, d_len)
+        round_bit = 1
+    val sticky = n_len > 0
+
+    if round_bit != 0 && (sticky || (q & 1) != 0):
+        q += 1
+        if biased_exp == 0:
+            if q == ((1 cast u64) << ((sig_bits - 1) cast u64)):
+                biased_exp = 1
+                q = 0
+        else:
+            if q == ((1 cast u64) << (sig_bits cast u64)):
+                q = q >> 1
+                biased_exp += 1
+                if biased_exp >= exp_max:
+                    return inf_bits
+
+    return (((biased_exp cast u64) << ((sig_bits - 1) cast u64)) | (q & mant_mask)) cast i64
 
 pub func isScalarType(ty: *Type) -> bool:
     return match ty.kind:
@@ -505,12 +785,18 @@ pub object AstContext:
         allocator: alloc::IAllocator
         void_type: *Type
         bool_type: *Type
+        i8_type: *Type
+        i16_type: *Type
+        i32_type: *Type
+        i64_type: *Type
         u8_type: *Type
         u16_type: *Type
         u32_type: *Type
         u64_type: *Type
-        i64_type: *Type
+        f32_type: *Type
+        f64_type: *Type
         int_lit_type: *Type
+        float_lit_type: *Type
         null_type: *Type
         cstr_type: *Type
         error_type: *Type
@@ -523,12 +809,18 @@ pub object AstContext:
                 allocator: allocator,
                 void_type: null,
                 bool_type: null,
+                i8_type: null,
+                i16_type: null,
+                i32_type: null,
+                i64_type: null,
                 u8_type: null,
                 u16_type: null,
                 u32_type: null,
                 u64_type: null,
-                i64_type: null,
+                f32_type: null,
+                f64_type: null,
                 int_lit_type: null,
+                float_lit_type: null,
                 null_type: null,
                 cstr_type: null,
                 error_type: null,
@@ -536,17 +828,23 @@ pub object AstContext:
                 root_module: null,
                 vtables: null
             }
-            ctx.void_type    = ctx.newType(TypeKind::VOID, 0, 1)
-            ctx.bool_type    = ctx.newType(TypeKind::BOOL, 1, 1)
-            ctx.u8_type      = ctx.newType(TypeKind::U8, 1, 1)
-            ctx.u16_type     = ctx.newType(TypeKind::U16, 2, 2)
-            ctx.u32_type     = ctx.newType(TypeKind::U32, 4, 4)
-            ctx.u64_type     = ctx.newType(TypeKind::U64, 8, 8)
-            ctx.i64_type     = ctx.newType(TypeKind::I64, 8, 8)
-            ctx.int_lit_type = ctx.newType(TypeKind::INT_LIT, 8, 8)
-            ctx.null_type    = ctx.newType(TypeKind::NULL, 8, 8)
-            ctx.cstr_type    = ctx.ptrType(ctx.u8_type)
-            ctx.error_type   = ctx.newType(TypeKind::ERROR, 8, 8)
+            ctx.void_type      = ctx.newType(TypeKind::VOID, 0, 1)
+            ctx.bool_type      = ctx.newType(TypeKind::BOOL, 1, 1)
+            ctx.i8_type        = ctx.newType(TypeKind::I8, 1, 1)
+            ctx.i16_type       = ctx.newType(TypeKind::I16, 2, 2)
+            ctx.i32_type       = ctx.newType(TypeKind::I32, 4, 4)
+            ctx.i64_type       = ctx.newType(TypeKind::I64, 8, 8)
+            ctx.u8_type        = ctx.newType(TypeKind::U8, 1, 1)
+            ctx.u16_type       = ctx.newType(TypeKind::U16, 2, 2)
+            ctx.u32_type       = ctx.newType(TypeKind::U32, 4, 4)
+            ctx.u64_type       = ctx.newType(TypeKind::U64, 8, 8)
+            ctx.f32_type       = ctx.newType(TypeKind::F32, 4, 4)
+            ctx.f64_type       = ctx.newType(TypeKind::F64, 8, 8)
+            ctx.int_lit_type   = ctx.newType(TypeKind::INT_LIT, 8, 8)
+            ctx.float_lit_type = ctx.newType(TypeKind::FLOAT_LIT, 8, 8)
+            ctx.null_type      = ctx.newType(TypeKind::NULL, 8, 8)
+            ctx.cstr_type      = ctx.ptrType(ctx.u8_type)
+            ctx.error_type     = ctx.newType(TypeKind::ERROR, 8, 8)
             return ctx
 
         func newType(var self, kind: TypeKind, size: i64, align: i64) -> *Type:

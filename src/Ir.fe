@@ -26,6 +26,7 @@ pub enum IrOp:
     ADDR_FN
     ADDR_VTABLE
     LOAD
+    LOADS
     STORE
     COPY_BYTES
     ZERO_BYTES
@@ -48,7 +49,30 @@ pub enum IrOp:
     LNOT
     TO_BOOL
     TRUNC
+    SEXT
     CMP
+    F32_ADD
+    F32_SUB
+    F32_MUL
+    F32_DIV
+    F32_NEG
+    F32_CMP
+    F64_ADD
+    F64_SUB
+    F64_MUL
+    F64_DIV
+    F64_NEG
+    F64_CMP
+    F32_TO_F64
+    F64_TO_F32
+    I64_TO_F32
+    I64_TO_F64
+    U64_TO_F32
+    U64_TO_F64
+    F32_TO_I64
+    F64_TO_I64
+    F32_TO_U64
+    F64_TO_U64
     LABEL
     JMP
     BRZ
@@ -111,6 +135,8 @@ pub struct IrFunc:
     id: i64
     name: *u8
     param_count: i64
+    float_param_mask: i64
+    returns_float: bool
     stack_bytes: i64
     vreg_count: i64
     label_count: i64
@@ -235,10 +261,12 @@ pub object IrProgram:
             val id = self.function_count
             self.function_count += 1
             val func_entry = &self.functions[id]
-            func_entry.id          = id
-            func_entry.name        = name
-            func_entry.param_count = param_count
-            func_entry.stack_bytes = 0
+            func_entry.id               = id
+            func_entry.name             = name
+            func_entry.param_count      = param_count
+            func_entry.float_param_mask = 0
+            func_entry.returns_float    = false
+            func_entry.stack_bytes      = 0
             func_entry.vreg_count  = 0
             func_entry.label_count = 0
             func_entry.inst_start  = 0
@@ -335,6 +363,11 @@ pub object IrProgram:
             self.emitRaw(IrOp::LOAD, dst, ptr_vreg, -1, 0, width)
             return dst
 
+        func emitLoadSigned(var self, ptr_vreg: i64, width: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::LOADS, dst, ptr_vreg, -1, 0, width)
+            return dst
+
         func emitStore(var self, ptr_vreg: i64, val_vreg: i64, width: i64):
             self.emitRaw(IrOp::STORE, -1, ptr_vreg, val_vreg, 0, width)
 
@@ -368,9 +401,17 @@ pub object IrProgram:
         func emitTrunc(var self, dst: i64, src1: i64, width: i64):
             self.emitRaw(IrOp::TRUNC, dst, src1, -1, 0, width)
 
+        func emitSext(var self, dst: i64, src1: i64, width: i64):
+            self.emitRaw(IrOp::SEXT, dst, src1, -1, 0, width)
+
         func emitCmp(var self, condition: IrCondition, src1: i64, src2: i64) -> i64:
             val dst = self.newVReg()
             self.emitRaw(IrOp::CMP, dst, src1, src2, 0, condition cast i64)
+            return dst
+
+        func emitFloatCmp(var self, is_f32: bool, condition: IrCondition, src1: i64, src2: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(is_f32 ? IrOp::F32_CMP : IrOp::F64_CMP, dst, src1, src2, 0, condition cast i64)
             return dst
 
         func emitLabel(var self, label_id: i64):
@@ -388,7 +429,10 @@ pub object IrProgram:
         func emitRet(var self, val_vreg: i64):
             self.emitRaw(IrOp::RET, -1, val_vreg, -1, 0, 0)
 
-        func emitCall(var self, is_extern: bool, target_id: i64, dst: i64, args: *i64, arg_count: i64):
+        func emitCall(var self, is_extern: bool, target_id: i64, dst: i64, args: *i64, arg_count: i64) =
+            self.emitCallAbi(is_extern, target_id, dst, args, arg_count, 0)
+
+        func emitCallAbi(var self, is_extern: bool, target_id: i64, dst: i64, args: *i64, arg_count: i64, abi_flags: i64):
             if self.call_arg_count + arg_count > IR_MAX_CALL_ARGS:
                 self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR call argument pool exceeded")
                 return
@@ -397,11 +441,14 @@ pub object IrProgram:
                 self.call_args[start + index] = args[index]
             self.call_arg_count = start + arg_count
             val op = is_extern ? IrOp::CALL_EXT : IrOp::CALL_FN
-            val inst = self.emitRaw(op, dst, -1, -1, 0, target_id)
+            val inst = self.emitRaw(op, dst, -1, -1, abi_flags, target_id)
             inst.arg_start = start
             inst.arg_count = arg_count
 
-        func emitCallInd(var self, fn_vreg: i64, dst: i64, args: *i64, arg_count: i64):
+        func emitCallInd(var self, fn_vreg: i64, dst: i64, args: *i64, arg_count: i64) =
+            self.emitCallIndAbi(fn_vreg, dst, args, arg_count, 0)
+
+        func emitCallIndAbi(var self, fn_vreg: i64, dst: i64, args: *i64, arg_count: i64, abi_flags: i64):
             if self.call_arg_count + arg_count > IR_MAX_CALL_ARGS:
                 self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR call argument pool exceeded")
                 return
@@ -409,7 +456,7 @@ pub object IrProgram:
             for index in 0..arg_count:
                 self.call_args[start + index] = args[index]
             self.call_arg_count = start + arg_count
-            val inst = self.emitRaw(IrOp::CALL_IND, dst, fn_vreg, -1, 0, 0)
+            val inst = self.emitRaw(IrOp::CALL_IND, dst, fn_vreg, -1, abi_flags, 0)
             inst.arg_start = start
             inst.arg_count = arg_count
 
@@ -452,7 +499,30 @@ pub object IrOptimizer:
                 IrOp::LNOT        => true
                 IrOp::TO_BOOL     => true
                 IrOp::TRUNC       => true
+                IrOp::SEXT        => true
                 IrOp::CMP         => true
+                IrOp::F32_ADD     => true
+                IrOp::F32_SUB     => true
+                IrOp::F32_MUL     => true
+                IrOp::F32_DIV     => true
+                IrOp::F32_NEG     => true
+                IrOp::F32_CMP     => true
+                IrOp::F64_ADD     => true
+                IrOp::F64_SUB     => true
+                IrOp::F64_MUL     => true
+                IrOp::F64_DIV     => true
+                IrOp::F64_NEG     => true
+                IrOp::F64_CMP     => true
+                IrOp::F32_TO_F64  => true
+                IrOp::F64_TO_F32  => true
+                IrOp::I64_TO_F32  => true
+                IrOp::I64_TO_F64  => true
+                IrOp::U64_TO_F32  => true
+                IrOp::U64_TO_F64  => true
+                IrOp::F32_TO_I64  => true
+                IrOp::F64_TO_I64  => true
+                IrOp::F32_TO_U64  => true
+                IrOp::F64_TO_U64  => true
                 _                 => false
 
         func optimizeFunction(var self, program: *IrProgram, func_entry: *IrFunc):
@@ -506,7 +576,7 @@ pub object IrOptimizer:
                         inst.src1      = -1
                         is_const[dst]  = 1
                         const_val[dst] = folded
-                elif op == IrOp::NEG || op == IrOp::NOT || op == IrOp::LNOT || op == IrOp::TO_BOOL || op == IrOp::TRUNC:
+                elif op == IrOp::NEG || op == IrOp::NOT || op == IrOp::LNOT || op == IrOp::TO_BOOL || op == IrOp::TRUNC || op == IrOp::SEXT || op == IrOp::F32_NEG || op == IrOp::F64_NEG:
                     if dst >= 0 && def_count[dst] == 1 && is_const[inst.src1] != 0:
                         val operand = const_val[inst.src1]
                         val folded = match op:
@@ -523,6 +593,17 @@ pub object IrOptimizer:
                                     operand & 0xFFFFFFFF
                                 else:
                                     operand
+                            IrOp::SEXT    =>
+                                if inst.aux == 1:
+                                    (operand << 56) >> 56
+                                elif inst.aux == 2:
+                                    (operand << 48) >> 48
+                                elif inst.aux == 4:
+                                    (operand << 32) >> 32
+                                else:
+                                    operand
+                            IrOp::F32_NEG => (((operand cast u64) ^ 0x80000000) & 0xFFFFFFFF) cast i64
+                            IrOp::F64_NEG => ((operand cast u64) ^ ((1 cast u64) << 63)) cast i64
                             _             => operand
                         inst.op        = IrOp::CONST
                         inst.imm       = folded

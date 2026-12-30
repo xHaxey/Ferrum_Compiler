@@ -108,7 +108,10 @@ pub object TypeChecker:
                         self.reportError(gd.file_path, gd.line, "global variable cannot be void")
                     gd.ty = gty
                     if gd.init_expr != null:
-                        gd.init_val = self.evalConstExpr(gd.init_expr)
+                        if ast::isFloatType(gty):
+                            gd.init_val = self.evalFloatConstExpr(gd.init_expr, gty.kind == ast::TypeKind::F32)
+                        else:
+                            gd.init_val = self.evalConstExpr(gd.init_expr)
                     val gvs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
                     gvs.name      = gd.name
                     gvs.is_mut    = true
@@ -575,6 +578,62 @@ pub object TypeChecker:
 
         // === Constant evaluator ===
 
+        func isFloatConstExpr(var self, ex: *ast::Expr) -> bool:
+            val k = ex.kind
+            if k == ast::ExprKind::FLOAT:
+                return true
+            if k == ast::ExprKind::UNARY && ex.op == lex::TokenKind::MINUS:
+                return self.isFloatConstExpr(ex.lhs)
+            if k == ast::ExprKind::IDENT:
+                val cd = self.findConstQ(ex.mod_alias, ex.str_ptr, ex.file_path, ex.line)
+                if cd != null:
+                    if cd.resolved == 0:
+                        self.resolveConstDecl(cd)
+                    return cd.ty != null && ast::isFloatType(cd.ty)
+            if k == ast::ExprKind::ENUM_VAL:
+                if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
+                    val cd = self.findConstQ(ex.str_ptr, ex.var_name, ex.file_path, ex.line)
+                    if cd != null:
+                        if cd.resolved == 0:
+                            self.resolveConstDecl(cd)
+                        return cd.ty != null && ast::isFloatType(cd.ty)
+            return false
+
+        func evalFloatConstExpr(var self, ex: *ast::Expr, is_f32: bool) -> i64:
+            val k = ex.kind
+            val fl = ex.file_path
+            val ln = ex.line
+            if k == ast::ExprKind::FLOAT:
+                return ast::parseFloatBits(ex.str_ptr, is_f32)
+            if k == ast::ExprKind::UNARY && ex.op == lex::TokenKind::MINUS:
+                val bits = self.evalFloatConstExpr(ex.lhs, is_f32)
+                if is_f32:
+                    return ((bits cast u64) ^ 0x80000000) cast i64
+                return ((bits cast u64) ^ ((1 cast u64) << 63)) cast i64
+            if k == ast::ExprKind::IDENT:
+                val cd = self.findConstQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if cd != null:
+                    if cd.resolved == 0:
+                        self.resolveConstDecl(cd)
+                    if cd.ty != null && ast::isFloatType(cd.ty):
+                        if (cd.ty.kind == ast::TypeKind::F32) == is_f32:
+                            return cd.int_val
+                        self.reportError(fl, ln, "float constant precision mismatch (f32 vs f64)")
+                        return 0
+            if k == ast::ExprKind::ENUM_VAL:
+                if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
+                    val cd = self.findConstQ(ex.str_ptr, ex.var_name, fl, ln)
+                    if cd != null:
+                        if cd.resolved == 0:
+                            self.resolveConstDecl(cd)
+                        if cd.ty != null && ast::isFloatType(cd.ty):
+                            if (cd.ty.kind == ast::TypeKind::F32) == is_f32:
+                                return cd.int_val
+                            self.reportError(fl, ln, "float constant precision mismatch (f32 vs f64)")
+                            return 0
+            self.reportError(fl, ln, "expected compile-time float constant expression")
+            return 0
+
         func evalConstExpr(var self, ex: *ast::Expr) -> i64:
             val k = ex.kind
             val fl = ex.file_path
@@ -847,8 +906,18 @@ pub object TypeChecker:
             cd.resolved = 1
             val saved_mod = self.current_mod
             self.current_mod = cd.owner_mod
-            cd.int_val = self.evalConstExpr(cd.expr)
-            cd.ty = cd.tref != null ? self.resolveType(cd.tref) : self.ast_ctx.int_lit_type
+            if cd.tref != null:
+                cd.ty = self.resolveType(cd.tref)
+                if ast::isFloatType(cd.ty):
+                    cd.int_val = self.evalFloatConstExpr(cd.expr, cd.ty.kind == ast::TypeKind::F32)
+                else:
+                    cd.int_val = self.evalConstExpr(cd.expr)
+            elif self.isFloatConstExpr(cd.expr):
+                cd.ty      = self.ast_ctx.f64_type
+                cd.int_val = self.evalFloatConstExpr(cd.expr, false)
+            else:
+                cd.int_val = self.evalConstExpr(cd.expr)
+                cd.ty      = self.ast_ctx.int_lit_type
             self.current_mod = saved_mod
             cd.resolved = 2
 
@@ -857,6 +926,8 @@ pub object TypeChecker:
         func materializeType(self, t: *ast::Type) -> *ast::Type:
             if t.kind == ast::TypeKind::INT_LIT:
                 return self.ast_ctx.i64_type
+            if t.kind == ast::TypeKind::FLOAT_LIT:
+                return self.ast_ctx.f64_type
             if t.kind == ast::TypeKind::NULL:
                 return self.ast_ctx.cstr_type
             return t
@@ -867,6 +938,8 @@ pub object TypeChecker:
             if ast::typesEqual(expected, actual):
                 return true
             if actual.kind == ast::TypeKind::INT_LIT && ast::isIntType(expected):
+                return true
+            if actual.kind == ast::TypeKind::FLOAT_LIT && ast::isFloatType(expected):
                 return true
             if actual.kind == ast::TypeKind::NULL && expected.kind == ast::TypeKind::PTR:
                 return true
@@ -883,7 +956,38 @@ pub object TypeChecker:
                     return true
             return false
 
+        func resolveFloatLiteral(var self, ex: *ast::Expr, target_ty: *ast::Type):
+            if ex == null || ex.ty == null || ex.ty.kind != ast::TypeKind::FLOAT_LIT:
+                return
+            val concrete = self.materializeType(target_ty)
+            ex.ty = concrete
+            val is_f32 = concrete.kind == ast::TypeKind::F32
+            if ex.kind == ast::ExprKind::FLOAT:
+                ex.int_val = ast::parseFloatBits(ex.str_ptr, is_f32)
+            elif ex.kind == ast::ExprKind::UNARY:
+                self.resolveFloatLiteral(ex.lhs, concrete)
+            elif ex.kind == ast::ExprKind::BINARY:
+                self.resolveFloatLiteral(ex.lhs, concrete)
+                self.resolveFloatLiteral(ex.rhs, concrete)
+            elif ex.kind == ast::ExprKind::IF:
+                self.resolveFloatLiteral(ex.rhs, concrete)
+                self.resolveFloatLiteral(ex.extra, concrete)
+            elif ex.kind == ast::ExprKind::BLOCK:
+                self.resolveFloatLiteral(ex.rhs, concrete)
+            elif ex.kind == ast::ExprKind::CATCH:
+                self.resolveFloatLiteral(ex.rhs, concrete)
+            elif ex.kind == ast::ExprKind::MATCH:
+                var arm = ex.arms
+                while arm != null:
+                    self.resolveFloatLiteral(arm.body, concrete)
+                    arm = arm.next
+
         func coerceExpr(var self, ex: *ast::Expr, expected: *ast::Type) -> *ast::Expr:
+            if ex == null || ex.ty == null:
+                return ex
+            if ast::isFloatType(expected) && ex.ty.kind == ast::TypeKind::FLOAT_LIT:
+                self.resolveFloatLiteral(ex, expected)
+                return ex
             if expected.kind == ast::TypeKind::INTERFACE && ex.ty.kind == ast::TypeKind::PTR && ex.ty.elem.kind == ast::TypeKind::STRUCT:
                 val sd = ex.ty.elem.decl cast *ast::StructDecl
                 val id = expected.decl cast *ast::InterfaceDecl
@@ -1071,6 +1175,8 @@ pub object TypeChecker:
 
             if k == ast::ExprKind::INT:
                 ex.ty = self.ast_ctx.int_lit_type; return self.ast_ctx.int_lit_type
+            if k == ast::ExprKind::FLOAT:
+                ex.ty = self.ast_ctx.float_lit_type; return self.ast_ctx.float_lit_type
             if k == ast::ExprKind::BOOL:
                 ex.ty = self.ast_ctx.bool_type; return self.ast_ctx.bool_type
             if k == ast::ExprKind::NULL:
@@ -1147,12 +1253,21 @@ pub object TypeChecker:
                         if ex.str_len != ev.field_count:
                             return self.failExpr(ex, "wrong number of payload arguments for enum variant")
                         var arg = ex.lhs
+                        var prev_arg: *ast::Expr = null
                         var ef = ev.fields
                         while arg != null:
                             val at = self.checkExpr(arg)
                             if !self.canCoerce(ef.ty, at):
                                 self.reportError(arg.file_path, arg.line, "enum variant payload type mismatch")
-                            arg = arg.next
+                            val nxt = arg.next
+                            val coerced = self.coerceExpr(arg, ef.ty)
+                            coerced.next = nxt
+                            if prev_arg == null:
+                                ex.lhs = coerced
+                            else:
+                                prev_arg.next = coerced
+                            prev_arg = coerced
+                            arg = nxt
                             ef  = ef.next
                         ex.int_val  = ev.int_val
                         ex.enum_var = ev
@@ -1245,9 +1360,14 @@ pub object TypeChecker:
                 if subt.kind == ast::TypeKind::ERROR:
                     ex.ty = self.ast_ctx.error_type
                     return self.ast_ctx.error_type
-                if uop == lex::TokenKind::MINUS || uop == lex::TokenKind::TILDE:
+                if uop == lex::TokenKind::MINUS:
+                    if !ast::isNumericType(subt):
+                        return self.failExpr(ex, "unary '-' requires numeric operand")
+                    ex.ty = subt
+                    return subt
+                if uop == lex::TokenKind::TILDE:
                     if !ast::isIntType(subt):
-                        return self.failExpr(ex, "unary '-' or '~' requires integer operand")
+                        return self.failExpr(ex, "unary '~' requires integer operand")
                     ex.ty = subt
                     return subt
                 if uop == lex::TokenKind::BANG:
@@ -1281,6 +1401,15 @@ pub object TypeChecker:
                     return to_t
                 if !ast::isScalarType(from_t) || !ast::isScalarType(to_t):
                     return self.failExpr(ex, "invalid 'cast' between non-scalar types")
+                val from_is_float = ast::isFloatType(from_t)
+                val to_is_float   = ast::isFloatType(to_t)
+                if from_is_float && !ast::isNumericType(to_t):
+                    return self.failExpr(ex, "cannot cast float to non-numeric type")
+                if to_is_float && !ast::isNumericType(from_t):
+                    return self.failExpr(ex, "cannot cast non-numeric type to float")
+                if from_t.kind == ast::TypeKind::FLOAT_LIT:
+                    val resolved_from = to_is_float ? to_t : self.ast_ctx.f64_type
+                    self.resolveFloatLiteral(ex.lhs, resolved_from)
                 ex.ty = to_t
                 return to_t
 
@@ -1338,19 +1467,36 @@ pub object TypeChecker:
                     val ut = self.unifyTypes(lt, rt)
                     if ut == null || !ast::isScalarType(ut):
                         return self.failExpr(ex, "incompatible types for '==' or '!='")
-                    ex.ty = self.ast_ctx.bool_type
+                    val mt = self.materializeType(ut)
+                    ex.lhs    = self.coerceExpr(ex.lhs, mt)
+                    ex.rhs    = self.coerceExpr(ex.rhs, mt)
+                    ex.cmp_ty = mt
+                    ex.ty     = self.ast_ctx.bool_type
                     return self.ast_ctx.bool_type
 
                 if bop == lex::TokenKind::LT || bop == lex::TokenKind::LE || bop == lex::TokenKind::GT || bop == lex::TokenKind::GE:
                     val ut = self.unifyTypes(lt, rt)
-                    if ut == null || (!ast::isIntType(ut) && ut.kind != ast::TypeKind::PTR):
-                        return self.failExpr(ex, "comparison requires matching integer or pointer types")
-                    ex.cmp_ty = self.materializeType(ut)
+                    if ut == null || (!ast::isNumericType(ut) && ut.kind != ast::TypeKind::PTR):
+                        return self.failExpr(ex, "comparison requires matching numeric or pointer types")
+                    val mt = self.materializeType(ut)
+                    ex.lhs    = self.coerceExpr(ex.lhs, mt)
+                    ex.rhs    = self.coerceExpr(ex.rhs, mt)
+                    ex.cmp_ty = mt
                     ex.ty     = self.ast_ctx.bool_type
                     return self.ast_ctx.bool_type
 
                 val ut = self.unifyTypes(lt, rt)
-                if ut == null || !ast::isIntType(ut):
+                if ut == null:
+                    return self.failExpr(ex, "arithmetic/bitwise operator requires matching numeric types")
+                if ast::isFloatType(ut):
+                    if bop != lex::TokenKind::PLUS && bop != lex::TokenKind::MINUS && bop != lex::TokenKind::STAR && bop != lex::TokenKind::SLASH:
+                        return self.failExpr(ex, "bitwise and modulo operators require integer types")
+                    if ut.kind == ast::TypeKind::F32 || ut.kind == ast::TypeKind::F64:
+                        ex.lhs = self.coerceExpr(ex.lhs, ut)
+                        ex.rhs = self.coerceExpr(ex.rhs, ut)
+                    ex.ty = ut
+                    return ut
+                if !ast::isIntType(ut):
                     return self.failExpr(ex, "arithmetic/bitwise operator requires matching integer types")
                 ex.ty = ut
                 return ut
@@ -1827,7 +1973,7 @@ pub object TypeChecker:
                     else:
                         self.reportError(fl, ln, "non-exhaustive match: add a wildcard '_' arm")
 
-                if res_ty.kind == ast::TypeKind::INTERFACE:
+                if res_ty.kind == ast::TypeKind::INTERFACE || res_ty.kind == ast::TypeKind::F32 || res_ty.kind == ast::TypeKind::F64:
                     var arm2 = ex.arms
                     while arm2 != null:
                         if !ast::exprAlwaysExits(arm2.body):
@@ -1868,6 +2014,7 @@ pub object TypeChecker:
                         vty = ann_ty
                     else:
                         vty = self.materializeType(ity)
+                        st.expr = self.coerceExpr(st.expr, vty)
                 if vty == null:
                     vty = self.ast_ctx.error_type
                 val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
@@ -1887,14 +2034,17 @@ pub object TypeChecker:
                 if lt.kind == ast::TypeKind::ERROR || rt.kind == ast::TypeKind::ERROR:
                     return
                 if st.op != lex::TokenKind::ASSIGN:
-                    if !ast::isIntType(lt):
-                        self.reportError(fl, ln, "compound assignment requires integer target")
+                    if ast::isFloatType(lt):
+                        if st.op != lex::TokenKind::PLUS_EQ && st.op != lex::TokenKind::MINUS_EQ && st.op != lex::TokenKind::STAR_EQ && st.op != lex::TokenKind::SLASH_EQ:
+                            self.reportError(fl, ln, "bitwise/modulo compound assignment requires integer target")
+                            return
+                    elif !ast::isIntType(lt):
+                        self.reportError(fl, ln, "compound assignment requires numeric target")
                         return
                 if !self.canCoerce(lt, rt):
                     self.reportError(fl, ln, "type mismatch in assignment")
                     return
-                if st.op == lex::TokenKind::ASSIGN:
-                    st.expr = self.coerceExpr(st.expr, lt)
+                st.expr = self.coerceExpr(st.expr, lt)
                 return
 
             if k == ast::StmtKind::EXPR:

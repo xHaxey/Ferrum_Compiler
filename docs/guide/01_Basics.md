@@ -40,10 +40,15 @@ Wszystkie wskaźniki i natywne słowa mają **zawsze 64 bity (8 bajtów)**.
 | Typ | Rozmiar | Opis |
 |---|---|---|
 | `i64` | 8 B | 64-bitowa liczba całkowita ze znakiem (domyślny typ literałów całkowitych) |
+| `i32` | 4 B | 32-bitowa liczba całkowita ze znakiem |
+| `i16` | 2 B | 16-bitowa liczba całkowita ze znakiem |
+| `i8` | 1 B | 8-bitowa liczba całkowita ze znakiem |
 | `u64` | 8 B | 64-bitowa liczba całkowita bez znaku |
 | `u32` | 4 B | 32-bitowa liczba całkowita bez znaku |
 | `u16` | 2 B | 16-bitowa liczba całkowita bez znaku |
 | `u8` | 1 B | Bajt (8 bitów bez znaku) |
+| `f64` | 8 B | 64-bitowa liczba zmiennoprzecinkowa IEEE-754 (domyślny typ literałów zmiennoprzecinkowych) |
+| `f32` | 4 B | 32-bitowa liczba zmiennoprzecinkowa IEEE-754 |
 | `bool` | 1 B | `true` lub `false` |
 | `void` | 0 B | Brak wartości zwrotnej |
 
@@ -56,6 +61,7 @@ Wszystkie wskaźniki i natywne słowa mają **zawsze 64 bity (8 bajtów)**.
 
 ### Literały
 - Całkowite: dziesiętne (`1_000_000`), szesnastkowe (`0xFF_00`), binarne (`0b1010_0101`).
+- Zmiennoprzecinkowe (IEEE-754 `f64` lub koercja do `f32`): `3.14`, `1_000.25`, `1.5e-2`, `2.5E+3`.
 - Znakowe (wartość `i64`): `'a'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\"'`.
 - Napisowe (`*u8`, zakończone zerem `\0`, przechowywane w `.rdata`): `"Hello, Ferrum!\n"`.
 

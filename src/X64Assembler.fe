@@ -144,6 +144,22 @@ pub object X64Assembler:
                 self.buffer.writeByte(0x8B)
                 self.emitMemBase(dst, base)
 
+        func emitLoadSignedRegMem(var self, dst: i64, base: i64, width: i64):
+            if width == 1:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xBE)
+                self.emitMemBase(dst, base)
+            elif width == 2:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xBF)
+                self.emitMemBase(dst, base)
+            elif width == 4:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, base >> 3))
+                self.buffer.writeByte(0x63)
+                self.emitMemBase(dst, base)
+            else:
+                self.emitLoadRegMem(dst, base, 8)
+
         func emitStoreMemReg(var self, base: i64, src: i64, width: i64):
             if width == 1:
                 self.buffer.writeByte(X64Assembler::rexByte(0, src >> 3, 0, base >> 3))
@@ -220,6 +236,164 @@ pub object X64Assembler:
                 self.buffer.writeByte(X64Assembler::modRmByte(3, src, dst))
             else:
                 self.emitMovRegReg(dst, src)
+
+        func emitSextRegReg(var self, dst: i64, src: i64, width: i64):
+            if width == 1:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, src >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xBE)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, dst, src))
+            elif width == 2:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, src >> 3))
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0xBF)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, dst, src))
+            elif width == 4:
+                self.buffer.writeByte(X64Assembler::rexByte(1, dst >> 3, 0, src >> 3))
+                self.buffer.writeByte(0x63)
+                self.buffer.writeByte(X64Assembler::modRmByte(3, dst, src))
+            else:
+                self.emitMovRegReg(dst, src)
+
+        func emitMovqXmmReg(var self, xmm: i64, reg: i64):
+            self.buffer.writeByte(0x66)
+            self.buffer.writeByte(X64Assembler::rexByte(1, xmm >> 3, 0, reg >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0x6E)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, xmm, reg))
+
+        func emitMovqRegXmm(var self, reg: i64, xmm: i64):
+            self.buffer.writeByte(0x66)
+            self.buffer.writeByte(X64Assembler::rexByte(1, xmm >> 3, 0, reg >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0x7E)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, xmm, reg))
+
+        func emitMovdXmmReg(var self, xmm: i64, reg: i64):
+            self.buffer.writeByte(0x66)
+            if xmm >= 8 || reg >= 8:
+                self.buffer.writeByte(X64Assembler::rexByte(0, xmm >> 3, 0, reg >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0x6E)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, xmm, reg))
+
+        func emitMovdRegXmm(var self, reg: i64, xmm: i64):
+            self.buffer.writeByte(0x66)
+            if xmm >= 8 || reg >= 8:
+                self.buffer.writeByte(X64Assembler::rexByte(0, xmm >> 3, 0, reg >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0x7E)
+            self.buffer.writeByte(X64Assembler::modRmByte(3, xmm, reg))
+
+        func emitMovsdMemDispXmm(var self, base: i64, disp: i64, xmm: i64):
+            self.buffer.writeByte(0xF2)
+            if xmm >= 8 || base >= 8:
+                self.buffer.writeByte(X64Assembler::rexByte(0, xmm >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0x11)
+            self.emitMemDisp(xmm, base, disp)
+
+        func emitSseScalarBinOp(var self, is_f32: bool, op_byte: u8):
+            self.buffer.writeByte(is_f32 ? 0xF3 : 0xF2)
+            self.buffer.writeByte(0x0F)
+            self.buffer.writeByte(op_byte)
+            self.buffer.writeByte(0xC1)
+
+        // Compares xmm0 and xmm1 according to IEEE-754 (NaN-safe), storing 0/1 in AL (uses DL for EQ/NE).
+        func emitSseCmpSetAl(var self, is_f32: bool, cond_raw: i64):
+            val swapped = (cond_raw == 2 || cond_raw == 3)
+            if !is_f32:
+                self.buffer.writeByte(0x66)
+            self.buffer.writeByte(0x0F)
+            self.buffer.writeByte(0x2E)
+            self.buffer.writeByte(swapped ? 0xC8 : 0xC1)
+            if cond_raw == 0:
+                // EQ: ZF=1 && PF=0
+                self.emitSetccAl(CC_E)
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0x9B); self.buffer.writeByte(0xC2)
+                self.buffer.writeByte(0x20); self.buffer.writeByte(0xD0)
+            elif cond_raw == 1:
+                // NE: ZF=0 || PF=1
+                self.emitSetccAl(CC_NE)
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0x9A); self.buffer.writeByte(0xC2)
+                self.buffer.writeByte(0x08); self.buffer.writeByte(0xD0)
+            elif cond_raw == 2 || cond_raw == 4:
+                // LT (swapped) / GT: CF=0 && ZF=0
+                self.emitSetccAl(CC_A)
+            else:
+                // LE (swapped) / GE: CF=0
+                self.emitSetccAl(CC_AE)
+
+        func emitCvtss2sdXmm0(var self):
+            self.buffer.writeByte(0xF3); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x5A); self.buffer.writeByte(0xC0)
+
+        func emitCvtsd2ssXmm0(var self):
+            self.buffer.writeByte(0xF2); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x5A); self.buffer.writeByte(0xC0)
+
+        func emitCvtsi2ssXmm0Rax(var self):
+            self.buffer.writeByte(0xF3); self.buffer.writeByte(0x48); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x2A); self.buffer.writeByte(0xC0)
+
+        func emitCvtsi2sdXmm0Rax(var self):
+            self.buffer.writeByte(0xF2); self.buffer.writeByte(0x48); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x2A); self.buffer.writeByte(0xC0)
+
+        func emitCvttss2siRaxXmm0(var self):
+            self.buffer.writeByte(0xF3); self.buffer.writeByte(0x48); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x2C); self.buffer.writeByte(0xC0)
+
+        func emitCvttsd2siRaxXmm0(var self):
+            self.buffer.writeByte(0xF2); self.buffer.writeByte(0x48); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x2C); self.buffer.writeByte(0xC0)
+
+        // Converts unsigned 64-bit integer in RAX to f32/f64 in XMM0 (clobbers RAX, RCX).
+        func emitCvtU64ToFloatXmm0Rax(var self, is_f32: bool):
+            self.emitTestRegReg(REG_RAX)
+            self.buffer.writeByte(0x78)
+            val js_patch = self.buffer.length()
+            self.buffer.writeByte(0)
+            if is_f32:
+                self.emitCvtsi2ssXmm0Rax()
+            else:
+                self.emitCvtsi2sdXmm0Rax()
+            self.buffer.writeByte(0xEB)
+            val jmp_patch = self.buffer.length()
+            self.buffer.writeByte(0)
+            val big_off = self.buffer.length()
+            self.buffer.patchByte(js_patch, (big_off - (js_patch + 1)) cast u8)
+            self.emitMovRegReg(REG_RCX, REG_RAX)
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0xD1); self.buffer.writeByte(0xE8)
+            self.buffer.writeByte(0x48); self.buffer.writeByte(0x83); self.buffer.writeByte(0xE1); self.buffer.writeByte(0x01)
+            self.emitOrRegReg(REG_RAX, REG_RCX)
+            if is_f32:
+                self.emitCvtsi2ssXmm0Rax()
+                self.buffer.writeByte(0xF3); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x58); self.buffer.writeByte(0xC0)
+            else:
+                self.emitCvtsi2sdXmm0Rax()
+                self.buffer.writeByte(0xF2); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x58); self.buffer.writeByte(0xC0)
+            val done_off = self.buffer.length()
+            self.buffer.patchByte(jmp_patch, (done_off - (jmp_patch + 1)) cast u8)
+
+        // Converts f32/f64 in XMM0 to unsigned 64-bit integer in RAX (clobbers RCX, XMM0, XMM1).
+        func emitCvtFloatToU64RaxXmm0(var self, is_f32: bool):
+            if is_f32:
+                self.emitMovRegImm(REG_RCX, 0x5F000000)
+                self.emitMovdXmmReg(1, REG_RCX)
+                self.buffer.writeByte(0x0F); self.buffer.writeByte(0x2E); self.buffer.writeByte(0xC1)
+            else:
+                self.emitMovRegImm(REG_RCX, 0x43E0000000000000)
+                self.emitMovqXmmReg(1, REG_RCX)
+                self.buffer.writeByte(0x66); self.buffer.writeByte(0x0F); self.buffer.writeByte(0x2E); self.buffer.writeByte(0xC1)
+            self.buffer.writeByte(0x73)
+            val jae_patch = self.buffer.length()
+            self.buffer.writeByte(0)
+            if is_f32:
+                self.emitCvttss2siRaxXmm0()
+            else:
+                self.emitCvttsd2siRaxXmm0()
+            self.buffer.writeByte(0xEB)
+            val jmp_patch = self.buffer.length()
+            self.buffer.writeByte(0)
+            val big_off = self.buffer.length()
+            self.buffer.patchByte(jae_patch, (big_off - (jae_patch + 1)) cast u8)
+            self.emitSseScalarBinOp(is_f32, 0x5C)
+            if is_f32:
+                self.emitCvttss2siRaxXmm0()
+            else:
+                self.emitCvttsd2siRaxXmm0()
+            self.emitMovRegImm(REG_RCX, ((1 cast u64) << 63) cast i64)
+            self.emitXorRegReg(REG_RAX, REG_RCX)
+            val done_off = self.buffer.length()
+            self.buffer.patchByte(jmp_patch, (done_off - (jmp_patch + 1)) cast u8)
 
         func emitIdivRaxRcx(var self):
             self.buffer.writeByte(0x48); self.buffer.writeByte(0x99)

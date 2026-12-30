@@ -173,6 +173,12 @@ pub object Parser:
                 ref.fn_param_count = p_cnt
                 ref.inner          = ret_tr
                 return ref
+            if tok.kind == lex::TokenKind::I8:
+                self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.i8_type; return r
+            if tok.kind == lex::TokenKind::I16:
+                self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.i16_type; return r
+            if tok.kind == lex::TokenKind::I32:
+                self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.i32_type; return r
             if tok.kind == lex::TokenKind::I64:
                 self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.i64_type; return r
             if tok.kind == lex::TokenKind::U64:
@@ -183,6 +189,10 @@ pub object Parser:
                 self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.u16_type; return r
             if tok.kind == lex::TokenKind::U8:
                 self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.u8_type; return r
+            if tok.kind == lex::TokenKind::F32:
+                self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.f32_type; return r
+            if tok.kind == lex::TokenKind::F64:
+                self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.f64_type; return r
             if tok.kind == lex::TokenKind::BOOL:
                 self.advance(); val r = self.ast_ctx.newTypeRef(ast::TypeRefKind::PRIM, fl, ln); r.ty = self.ast_ctx.bool_type; return r
             if tok.kind == lex::TokenKind::VOID:
@@ -248,6 +258,7 @@ pub object Parser:
             return match kind:
                 lex::TokenKind::IDENT   => true
                 lex::TokenKind::INT     => true
+                lex::TokenKind::FLOAT   => true
                 lex::TokenKind::STRING  => true
                 lex::TokenKind::TRUE    => true
                 lex::TokenKind::FALSE   => true
@@ -345,6 +356,12 @@ pub object Parser:
                 val ei = self.ast_ctx.newExpr(ast::ExprKind::INT, fl, ln)
                 ei.int_val = lex::tokenNumber(tok)
                 return ei
+            if kind == lex::TokenKind::FLOAT:
+                self.advance()
+                val ef = self.ast_ctx.newExpr(ast::ExprKind::FLOAT, fl, ln)
+                ef.str_ptr = lex::tokenText(tok)
+                ef.int_val = ast::parseFloatBits(ef.str_ptr, false)
+                return ef
             if kind == lex::TokenKind::TRUE:
                 self.advance()
                 val eb = self.ast_ctx.newExpr(ast::ExprKind::BOOL, fl, ln)

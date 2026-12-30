@@ -17,6 +17,7 @@ pub enum TokenKind:
     DEDENT
     IDENT
     INT
+    FLOAT
     STRING
     MODULE
     IMPORT
@@ -57,11 +58,16 @@ pub enum TokenKind:
     AS
     CAST
     SIZEOF
+    I8
+    I16
+    I32
     I64
     U64
     U32
     U16
     U8
+    F32
+    F64
     BOOL
     VOID
     LPAREN
@@ -277,6 +283,12 @@ pub object Lexer:
                 return TokenKind::CAST
             if str::equals(text, "sizeof"):
                 return TokenKind::SIZEOF
+            if str::equals(text, "i8"):
+                return TokenKind::I8
+            if str::equals(text, "i16"):
+                return TokenKind::I16
+            if str::equals(text, "i32"):
+                return TokenKind::I32
             if str::equals(text, "i64"):
                 return TokenKind::I64
             if str::equals(text, "u64"):
@@ -287,6 +299,10 @@ pub object Lexer:
                 return TokenKind::U16
             if str::equals(text, "u8"):
                 return TokenKind::U8
+            if str::equals(text, "f32"):
+                return TokenKind::F32
+            if str::equals(text, "f64"):
+                return TokenKind::F64
             if str::equals(text, "bool"):
                 return TokenKind::BOOL
             if str::equals(text, "void"):
@@ -515,10 +531,32 @@ pub object Lexer:
                                 value = (value << 1) | ((source[pos] - '0') cast i64)
                             pos += 1
                     else:
+                        val num_start = pos
                         while Lexer::isDigit(source[pos]) || source[pos] == '_':
                             if source[pos] != '_':
                                 value = value * 10 + ((source[pos] - '0') cast i64)
                             pos += 1
+                        var is_float = false
+                        if source[pos] == '.' && Lexer::isDigit(source[pos + 1]):
+                            is_float = true
+                            pos += 1
+                            while Lexer::isDigit(source[pos]) || source[pos] == '_':
+                                pos += 1
+                        if source[pos] == 'e' || source[pos] == 'E':
+                            val e1 = source[pos + 1]
+                            val e2 = e1 != 0 ? source[pos + 2] : 0
+                            if Lexer::isDigit(e1) || ((e1 == '+' || e1 == '-') && Lexer::isDigit(e2)):
+                                is_float = true
+                                pos += 1
+                                if source[pos] == '+' || source[pos] == '-':
+                                    pos += 1
+                                while Lexer::isDigit(source[pos]) || source[pos] == '_':
+                                    pos += 1
+                        if is_float:
+                            val flen = pos - num_start
+                            val ftext = str::duplicateSliceWith(self.allocator, &source[num_start], flen)
+                            self.emitData(TokenKind::FLOAT, TokenData::TEXT(ftext, flen), path, line)
+                            continue
                     self.emitData(TokenKind::INT, TokenData::NUM(value), path, line)
                     continue
 
