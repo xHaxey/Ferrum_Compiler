@@ -30,6 +30,7 @@ pub enum TokenKind:
     GLOBAL
     CONST
     STRUCT
+    UNION
     OBJECT
     INTERFACE
     IMPLEMENTS
@@ -83,6 +84,7 @@ pub enum TokenKind:
     COLON
     SEMI
     QUESTION
+    AT
     COLON_COLON
     ARROW
     FAT_ARROW
@@ -227,6 +229,8 @@ pub object Lexer:
                 return TokenKind::CONST
             if str::equals(text, "struct"):
                 return TokenKind::STRUCT
+            if str::equals(text, "union"):
+                return TokenKind::UNION
             if str::equals(text, "object"):
                 return TokenKind::OBJECT
             if str::equals(text, "interface"):
@@ -651,6 +655,7 @@ pub object Lexer:
                     ':' => self.emitSimple(TokenKind::COLON,    path, line)
                     ';' => self.emitSimple(TokenKind::SEMI,     path, line)
                     '?' => self.emitSimple(TokenKind::QUESTION, path, line)
+                    '@' => self.emitSimple(TokenKind::AT,       path, line)
                     '=' => self.emitSimple(TokenKind::ASSIGN,   path, line)
                     '+' => self.emitSimple(TokenKind::PLUS,     path, line)
                     '-' => self.emitSimple(TokenKind::MINUS,    path, line)

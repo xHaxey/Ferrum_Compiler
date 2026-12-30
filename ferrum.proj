@@ -92,6 +92,11 @@ tests:
         exit: 42
         ir_roundtrip: true
 
+    test "16_layout_embed_gui":
+        src: "tests/16_layout_embed_gui.fe"
+        exit: 42
+        ir_roundtrip: true
+
     test "err_immutable":
         src: "tests/err_immutable.fe"
         expect_error: "immutable"
@@ -193,3 +198,15 @@ tests:
     test "err_float_compound_mod":
         src: "tests/err_float_compound_mod.fe"
         expect_error: "bitwise/modulo compound assignment requires integer target"
+
+    test "err_union_multi_init":
+        src: "tests/err_union_multi_init.fe"
+        expect_error: "union literal cannot initialize more than one field"
+
+    test "err_union_empty_init":
+        src: "tests/err_union_empty_init.fe"
+        expect_error: "union literal must initialize exactly one field"
+
+    test "err_bad_align":
+        src: "tests/err_bad_align.fe"
+        expect_error: "positive power of two"

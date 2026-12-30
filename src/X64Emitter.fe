@@ -40,6 +40,9 @@ pub object X64Emitter:
                 local_base: 0
             }
 
+        func setSubsystem(var self, subsystem: u16):
+            self.pe_writer.setSubsystem(subsystem)
+
         func emitProgram(var self, program: *ir::IrProgram) -> *alloc::ByteBuffer ! diag::CompilerError:
             self.text_buffer.clear()
             self.rdata_buffer.clear()
@@ -228,8 +231,8 @@ pub object X64Emitter:
             val saved_bytes = self.saved_count * 8
             val local_bytes = mem::alignUp(func_entry.stack_bytes, 8)
             val spill_bytes = self.reg_alloc.spillCount() * 8
-            self.local_base = saved_bytes + local_bytes
-            val total_below_rbp = mem::alignUp(saved_bytes + local_bytes + spill_bytes + outgoing_bytes, 16)
+            self.local_base = mem::alignUp(saved_bytes + local_bytes, 16)
+            val total_below_rbp = mem::alignUp(self.local_base + spill_bytes + outgoing_bytes, 16)
             val sub_rsp = total_below_rbp - saved_bytes
 
             func_entry.text_offset = asm.currentOffset()

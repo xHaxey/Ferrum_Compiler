@@ -9,7 +9,7 @@ import compiler::pe64Writer as pe64
 pub const IR_MAX_INSTS: i64     = 131072
 pub const IR_MAX_CALL_ARGS: i64 = 131072
 pub const IR_MAX_FUNCS: i64     = 2048
-pub const IR_MAX_EXTERNS: i64   = 512
+pub const IR_MAX_EXTERNS: i64   = 4096
 pub const IR_MAX_GLOBALS: i64   = 2048
 pub const IR_MAX_RDATA: i64     = 8192
 pub const IR_MAX_VTABLES: i64   = 512
@@ -297,9 +297,13 @@ pub object IrProgram:
             func_entry.label_count = label_id + 1
             return label_id
 
-        func allocateStack(var self, byte_size: i64) -> i64:
+        func allocateStack(var self, byte_size: i64) -> i64 =
+            self.allocateStackAligned(byte_size, 8)
+
+        func allocateStackAligned(var self, byte_size: i64, align: i64) -> i64:
             val func_entry = self.current_function
-            val offset = func_entry.stack_bytes
+            val eff_align = align > 16 ? 16 : (align < 8 ? 8 : align)
+            val offset = mem::alignUp(func_entry.stack_bytes, eff_align)
             val aligned_size = mem::alignUp(byte_size < 8 ? 8 : byte_size, 8)
             func_entry.stack_bytes = offset + aligned_size
             return offset

@@ -7,8 +7,11 @@ import std::str
 const PE_IMAGE_BASE: u64       = 0x140000000
 const PE_SECTION_ALIGN: i64    = 0x1000
 const PE_FILE_ALIGN: i64       = 0x200
-const PE_MAX_IMPORTS: i64      = 256
-const PE_MAX_DLLS: i64         = 32
+const PE_MAX_IMPORTS: i64      = 4096
+const PE_MAX_DLLS: i64         = 128
+
+pub const SUBSYSTEM_GUI: u16     = 2
+pub const SUBSYSTEM_CONSOLE: u16 = 3
 
 const SECTION_TEXT_FLAGS: u32  = 0x60000020
 const SECTION_RDATA_FLAGS: u32 = 0x40000040
@@ -56,9 +59,13 @@ pub object Pe64Writer:
                 iat_size: 0,
                 has_data: false,
                 data_rva: 0,
+                subsystem: SUBSYSTEM_CONSOLE,
                 idata_buffer: alloc::ByteBuffer::create(allocator, 65536),
                 executable_buffer: alloc::ByteBuffer::create(allocator, 4194304)
             }
+
+        func setSubsystem(var self, subsystem: u16):
+            self.subsystem = subsystem
 
         func textRva(self) -> i64 = self.text_rva
         func rdataRva(self) -> i64 = self.rdata_rva
@@ -163,7 +170,7 @@ pub object Pe64Writer:
             self.executable_buffer.writeU32(image_size cast u32)
             self.executable_buffer.writeU32(header_size cast u32)
             self.executable_buffer.writeU32(0)
-            self.executable_buffer.writeU16(3)
+            self.executable_buffer.writeU16(self.subsystem)
             self.executable_buffer.writeU16(0x8100)
             self.executable_buffer.writeU64(0x100000)
             self.executable_buffer.writeU64(0x1000)
@@ -223,6 +230,7 @@ pub object Pe64Writer:
         iat_size: i64
         has_data: bool
         data_rva: i64
+        subsystem: u16
         idata_buffer: alloc::ByteBuffer
         executable_buffer: alloc::ByteBuffer
 

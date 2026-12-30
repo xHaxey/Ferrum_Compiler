@@ -19,6 +19,7 @@ pub struct CliOptions:
     want_dump_ir: bool
     from_ir: bool
     mod_cache_path: *u8
+    subsystem: u16
 
 struct ProjectPath:
     dir: *u8
@@ -28,6 +29,7 @@ struct ProjectTarget:
     name: *u8
     entry: *u8
     out_path: *u8
+    is_gui: bool
     next: *ProjectTarget
 
 struct ExpectedError:
@@ -109,7 +111,8 @@ pub func parseCompilerCli(allocator: alloc::IAllocator) -> CliOptions ! diag::Co
         dump_ir_path: null,
         want_dump_ir: false,
         from_ir: false,
-        mod_cache_path: null
+        mod_cache_path: null,
+        subsystem: 3
     }
     var cmd = win::GetCommandLineA()
     nextCliArg(allocator, &cmd)
@@ -145,13 +148,23 @@ pub func parseCompilerCli(allocator: alloc::IAllocator) -> CliOptions ! diag::Co
                     nextCliArg(allocator, &cmd)
         elif str::equals(arg, "--from-ir"):
             opts.from_ir = true
+        elif str::equals(arg, "--subsystem"):
+            val sub_name = nextCliArg(allocator, &cmd)
+            if sub_name == null:
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: expected 'console' or 'gui' after --subsystem")
+            if str::equalsIgnoreCase(sub_name, "gui"):
+                opts.subsystem = 2
+            elif str::equalsIgnoreCase(sub_name, "console"):
+                opts.subsystem = 3
+            else:
+                escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: unknown subsystem (expected 'console' or 'gui')")
         elif opts.input_path == null:
             opts.input_path = arg
         else:
             escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: unexpected argument")
 
     if opts.input_path == null:
-        escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "Usage:\n  ferrum <build|run|test|selfhost|clean|init> [args]\n  ferrum <input.fe|input.fir> [-I <dir>] [--dump-ir [out.fir]] [--from-ir] [-o <output.exe>]")
+        escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "Usage:\n  ferrum <build|run|test|selfhost|clean|init> [args]\n  ferrum <input.fe|input.fir> [-I <dir>] [--dump-ir [out.fir]] [--from-ir] [--subsystem console|gui] [-o <output.exe>]")
     if opts.output_path == null:
         opts.output_path = "out.exe"
     return opts
@@ -220,7 +233,7 @@ pub object BuildSystem:
             bb.writeByte('"')
             return bb.asCString()
 
-        func buildCompileCommand(self, compiler_exe: *u8, src: *u8, out_exe: *u8, proj: *ProjectManifest, dump_ir_path: *u8) -> *u8:
+        func buildCompileCommand(self, compiler_exe: *u8, src: *u8, out_exe: *u8, proj: *ProjectManifest, dump_ir_path: *u8, is_gui: bool) -> *u8:
             var bb = alloc::ByteBuffer::create(self.allocator, 512)
             bb.writeCString(self.quoteArg(compiler_exe))
             bb.writeCString(" ")
@@ -236,6 +249,8 @@ pub object BuildSystem:
             if dump_ir_path != null:
                 bb.writeCString(" --dump-ir ")
                 bb.writeCString(self.quoteArg(dump_ir_path))
+            if is_gui:
+                bb.writeCString(" --subsystem gui")
             bb.writeCString(" -o ")
             bb.writeCString(self.quoteArg(out_exe))
             return bb.asCString()
@@ -421,12 +436,22 @@ pub object BuildSystem:
                         val sub = &lines[li]
                         val v_entry = BuildSystem::parseKvValue(sub.text, "entry")
                         val v_out   = BuildSystem::parseKvValue(sub.text, "out")
+                        val v_sub   = BuildSystem::parseKvValue(sub.text, "subsystem")
                         if v_entry != null:
                             var p = 0
                             tg.entry = self.parseQuoted(v_entry, &p, sub.line_no)? escape
                         elif v_out != null:
                             var p = 0
                             tg.out_path = self.parseQuoted(v_out, &p, sub.line_no)? escape
+                        elif v_sub != null:
+                            var p = 0
+                            val sub_str = self.parseQuoted(v_sub, &p, sub.line_no)? escape
+                            if str::equalsIgnoreCase(sub_str, "gui"):
+                                tg.is_gui = true
+                            elif str::equalsIgnoreCase(sub_str, "console"):
+                                tg.is_gui = false
+                            else:
+                                escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, sub.line_no, "unknown target subsystem (expected \"console\" or \"gui\")")
                         else:
                             escape diag::CompilerError::create(diag::ErrorPhase::BUILD_SYSTEM, path, sub.line_no, "unknown attribute in target section")
                         li += 1
@@ -563,7 +588,7 @@ pub object BuildSystem:
                     return 0
 
             val stage_out = str::concat(tg.out_path, ".new")
-            val cmd = self.buildCompileCommand(self.selfExecutablePath(), tg.entry, stage_out, proj, null)
+            val cmd = self.buildCompileCommand(self.selfExecutablePath(), tg.entry, stage_out, proj, null, tg.is_gui)
             val rc = proc::runProcess(cmd)
             if rc != 0:
                 fs::deleteFile(stage_out)
@@ -660,13 +685,13 @@ pub object BuildSystem:
             val gen2 = "build\\ferrum_gen2.exe"
 
             io::printLine("=== [Self-Host] gen1 ===")
-            val cmd1 = self.buildCompileCommand(self.selfExecutablePath(), entry, gen1, proj, null)
+            val cmd1 = self.buildCompileCommand(self.selfExecutablePath(), entry, gen1, proj, null, false)
             if proc::runProcess(cmd1) != 0:
                 io::printErrorLine("[FAIL] Self-host gen1 compilation failed")
                 return 1
 
             io::printLine("=== [Self-Host] gen2 ===")
-            val cmd2 = self.buildCompileCommand(gen1, entry, gen2, proj, null)
+            val cmd2 = self.buildCompileCommand(gen1, entry, gen2, proj, null, false)
             if proc::runProcess(cmd2) != 0:
                 io::printErrorLine("[FAIL] Self-host gen2 compilation failed")
                 return 1
@@ -683,11 +708,11 @@ pub object BuildSystem:
             val self_fir = "build\\ferrum_self.fir"
             val self_fe  = "build\\ferrum_self_fe.exe"
             val self_ir  = "build\\ferrum_self_fir.exe"
-            val cmd_ir1 = self.buildCompileCommand(gen2, entry, self_fe, proj, self_fir)
+            val cmd_ir1 = self.buildCompileCommand(gen2, entry, self_fe, proj, self_fir, false)
             if proc::runProcess(cmd_ir1) != 0:
                 io::printErrorLine("[FAIL] Self-host --dump-ir failed")
                 return 1
-            val cmd_ir2 = self.buildCompileCommand(gen2, self_fir, self_ir, null, null)
+            val cmd_ir2 = self.buildCompileCommand(gen2, self_fir, self_ir, null, null, false)
             if proc::runProcess(cmd_ir2) != 0:
                 io::printErrorLine("[FAIL] Self-host standalone .fir compilation failed")
                 return 1
@@ -758,7 +783,7 @@ pub object BuildSystem:
 
                 if ts.expect_errors != null:
                     val err_exe = "build\\test_err.exe"
-                    val cmd = self.buildCompileCommand(compiler_bin, ts.src, err_exe, proj, null)
+                    val cmd = self.buildCompileCommand(compiler_bin, ts.src, err_exe, proj, null, false)
                     var cap = alloc::ByteBuffer::create(self.allocator, 256)
                     val rc = proc::runProcessCapture(cmd, &cap)
                     val out_s = str::trimTrailingLineEndings(cap.asCString())
@@ -780,7 +805,7 @@ pub object BuildSystem:
                 val out_exe = str::concat("build\\test_", str::concat(ts.name, ".exe"))
                 val ir_path = ts.ir_roundtrip ? str::concat("build\\test_", str::concat(ts.name, ".fir")) : null
                 val is_fir_in = str::endsWith(ts.src, ".fir")
-                val cmd = self.buildCompileCommand(compiler_bin, ts.src, out_exe, is_fir_in ? null : proj, ir_path)
+                val cmd = self.buildCompileCommand(compiler_bin, ts.src, out_exe, is_fir_in ? null : proj, ir_path, false)
                 if proc::runProcess(cmd) != 0:
                     io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(": compilation failed")
                     return 1
@@ -818,7 +843,7 @@ pub object BuildSystem:
                 if ts.ir_roundtrip:
                     total += 1
                     val ir_exe = str::concat("build\\test_", str::concat(ts.name, "_ir.exe"))
-                    val cmd_ir = self.buildCompileCommand(compiler_bin, ir_path, ir_exe, null, null)
+                    val cmd_ir = self.buildCompileCommand(compiler_bin, ir_path, ir_exe, null, null, false)
                     if proc::runProcess(cmd_ir) != 0:
                         io::printError("[FAIL] "); io::printError(ts.name); io::printErrorLine(" .fir compile failed")
                         return 1

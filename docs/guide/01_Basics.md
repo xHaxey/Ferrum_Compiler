@@ -65,13 +65,36 @@ Wszystkie wskaźniki i natywne słowa mają **zawsze 64 bity (8 bajtów)**.
 - Znakowe (wartość `i64`): `'a'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`, `'\"'`.
 - Napisowe (`*u8`, zakończone zerem `\0`, przechowywane w `.rdata`): `"Hello, Ferrum!\n"`.
 
-### Rzutowanie i `sizeof`
+### Rzutowanie, `sizeof` oraz dyrektywy czasu kompilacji
 ```fe
 val wide: i64 = -1
 val unsigned_val = wide cast u64
 val byte_ptr = buffer cast *u8
 val pointer_size = sizeof(*u8)   // zawsze 8
+
+// Wbudowywanie plików binarnych (shadery SPIR-V/DXIL, fonty) bezpośrednio do .rdata:
+const SHADER_BYTES: *u8 = @embedBytes("shaders/ui.spv")
+const SHADER_SIZE: i64  = @embedSize("shaders/ui.spv")
 ```
+
+### Kontrola layoutu C-ABI: `union`, `@packed`, `@align(N)`
+```fe
+pub union ColorValue:
+    f4: [f32; 4]
+    u4: [u32; 4]
+
+@packed
+pub struct BmpHeader:
+    magic: u16
+    file_size: u32
+
+@align(16)
+pub struct UniformBuffer:
+    color: [f32; 4]
+    scale: f32
+```
+- Wszystkie pola `union` mają offset `0`; literał unii wymaga dokładnie jednego pola (pozostałe bajty są zerowane).
+- `@packed` usuwa padding między polami; `@align(N)` (`N` będące potęgą dwójki) wymusza wyrównanie typu i zmiennych lokalnych (do 16 B na stosie).
 
 ---
 

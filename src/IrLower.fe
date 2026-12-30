@@ -294,7 +294,7 @@ pub object IrLowerer:
             val k = ex.kind
             val ty = ex.ty
 
-            if k == ast::ExprKind::INT || k == ast::ExprKind::FLOAT || k == ast::ExprKind::BOOL || k == ast::ExprKind::SIZEOF:
+            if k == ast::ExprKind::INT || k == ast::ExprKind::FLOAT || k == ast::ExprKind::BOOL || k == ast::ExprKind::SIZEOF || k == ast::ExprKind::EMBED_SIZE:
                 return self.program.emitConst(ex.int_val)
 
             if k == ast::ExprKind::NULL:
@@ -302,6 +302,10 @@ pub object IrLowerer:
 
             if k == ast::ExprKind::STR:
                 val rid = self.program.addRData(ex.str_ptr, ex.str_len + 1)
+                return self.program.emitAddrRData(rid)
+
+            if k == ast::ExprKind::EMBED_BYTES:
+                val rid = self.program.addRData(ex.str_ptr, ex.str_len)
                 return self.program.emitAddrRData(rid)
 
             if k == ast::ExprKind::ENUM_VAL:
@@ -326,7 +330,7 @@ pub object IrLowerer:
                 return v_slot
 
             if k == ast::ExprKind::STRUCT_LIT:
-                val slot_off = self.program.allocateStack(ty.size)
+                val slot_off = self.program.allocateStackAligned(ty.size, ty.align)
                 val v_slot = self.program.emitAddrLocal(slot_off)
                 self.program.emitZero(v_slot, ty.size)
                 var fi = ex.field_inits
@@ -342,6 +346,10 @@ pub object IrLowerer:
 
             if k == ast::ExprKind::IDENT:
                 if ex.sym_kind == ast::SymKind::CONST:
+                    val cd = ex.sym_ptr cast *ast::ConstDecl
+                    if cd.is_rdata:
+                        val rid = self.program.addRData(cd.rdata_ptr, cd.rdata_len)
+                        return self.program.emitAddrRData(rid)
                     return self.program.emitConst(ex.int_val)
                 if ex.sym_kind == ast::SymKind::FN:
                     val fd = ex.sym_ptr cast *ast::FnDecl
@@ -493,12 +501,16 @@ pub object IrLowerer:
                 val arg_buf = self.allocator.allocate((total > 0 ? total : 1) * 8) cast *i64
                 var idx = 0
                 if has_sret:
-                    val sret_off = self.program.allocateStack(ty.size)
+                    val sret_off = self.program.allocateStackAligned(ty.size, ty.align)
                     arg_buf[0] = self.program.emitAddrLocal(sret_off)
                     idx = 1
                 var arg = ex.lhs
                 while arg != null:
-                    arg_buf[idx] = self.genExpr(arg)
+                    val av = self.genExpr(arg)
+                    if ex.sym_kind == ast::SymKind::EXTERN && arg.ty.kind == ast::TypeKind::STRUCT && (arg.ty.size == 1 || arg.ty.size == 2 || arg.ty.size == 4 || arg.ty.size == 8):
+                        arg_buf[idx] = self.program.emitLoad(av, arg.ty.size)
+                    else:
+                        arg_buf[idx] = av
                     idx += 1
                     arg = arg.next
                 val dst_v = ty.kind == ast::TypeKind::VOID ? -1 : self.program.newVReg()
@@ -506,6 +518,11 @@ pub object IrLowerer:
                     val xd = ex.sym_ptr cast *ast::ExternDecl
                     val abi = IrLowerer::callAbiFlagsFromParams(0, xd.params, xd.ret_ty, false)
                     self.program.emitCallAbi(true, xd.ir_id, dst_v, arg_buf, total, abi)
+                    if ty.kind == ast::TypeKind::STRUCT && (ty.size == 1 || ty.size == 2 || ty.size == 4 || ty.size == 8):
+                        val ret_off = self.program.allocateStackAligned(ty.size, ty.align)
+                        val v_slot  = self.program.emitAddrLocal(ret_off)
+                        self.program.emitStore(v_slot, dst_v, ty.size)
+                        return v_slot
                 else:
                     val fd = ex.sym_ptr cast *ast::FnDecl
                     val abi = IrLowerer::callAbiFlagsFromParams(has_sret ? 1 : 0, fd.params, fd.ret_ty, has_sret)
@@ -792,7 +809,7 @@ pub object IrLowerer:
                     else:
                         self.assignScalarVReg(vv, self.genExpr(st.expr), vty)
                 else:
-                    val off = self.program.allocateStack(vty.size)
+                    val off = self.program.allocateStackAligned(vty.size, vty.align)
                     vs.ir_vreg         = -1
                     vs.ir_local_offset = off
                     val v_a = self.program.emitAddrLocal(off)

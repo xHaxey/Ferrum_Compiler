@@ -88,8 +88,8 @@ pub object Parser:
                     self.advance()
                     continue
                 if depth == 0 && (kind == lex::TokenKind::IMPORT || kind == lex::TokenKind::USE ||
-                    kind == lex::TokenKind::PUB || kind == lex::TokenKind::CONST ||
-                    kind == lex::TokenKind::ENUM || kind == lex::TokenKind::STRUCT ||
+                    kind == lex::TokenKind::PUB || kind == lex::TokenKind::AT || kind == lex::TokenKind::CONST ||
+                    kind == lex::TokenKind::ENUM || kind == lex::TokenKind::STRUCT || kind == lex::TokenKind::UNION ||
                     kind == lex::TokenKind::INTERFACE || kind == lex::TokenKind::OBJECT ||
                     kind == lex::TokenKind::GLOBAL || kind == lex::TokenKind::EXTERN ||
                     kind == lex::TokenKind::FUNC):
@@ -268,6 +268,7 @@ pub object Parser:
                 lex::TokenKind::IF      => true
                 lex::TokenKind::MATCH   => true
                 lex::TokenKind::SIZEOF  => true
+                lex::TokenKind::AT      => true
                 _                       => false
 
         func parseInlineBranchBody(var self) -> *ast::Expr ! diag::CompilerError:
@@ -394,6 +395,22 @@ pub object Parser:
                 val esz = self.ast_ctx.newExpr(ast::ExprKind::SIZEOF, fl, ln)
                 esz.tref = tr
                 return esz
+            if kind == lex::TokenKind::AT:
+                self.advance()
+                val dir_t = self.expect(lex::TokenKind::IDENT, "expected directive name after '@'")? escape
+                val dir_name = lex::tokenText(dir_t)
+                self.expect(lex::TokenKind::LPAREN, "expected '(' after compile-time directive")? escape
+                val path_t = self.expect(lex::TokenKind::STRING, "expected file path string literal in directive")? escape
+                self.expect(lex::TokenKind::RPAREN, "expected ')' after directive argument")? escape
+                if str::equals(dir_name, "embedBytes"):
+                    val eb = self.ast_ctx.newExpr(ast::ExprKind::EMBED_BYTES, fl, ln)
+                    eb.str_ptr = lex::tokenText(path_t)
+                    return eb
+                if str::equals(dir_name, "embedSize"):
+                    val es = self.ast_ctx.newExpr(ast::ExprKind::EMBED_SIZE, fl, ln)
+                    es.str_ptr = lex::tokenText(path_t)
+                    return es
+                escape self.makeError("unknown compile-time directive (expected @embedBytes or @embedSize)")
             if kind == lex::TokenKind::IF:
                 return self.parseIfExpr()? escape
             if kind == lex::TokenKind::MATCH:
@@ -1309,12 +1326,33 @@ pub object Parser:
                 self.expectEndOfLine("expected newline after use")? escape
                 return
 
+            var is_packed = false
+            var align_expr: *ast::Expr = null
+            while kind == lex::TokenKind::AT:
+                self.advance()
+                val attr_t = self.expect(lex::TokenKind::IDENT, "expected attribute name after '@'")? escape
+                val attr_name = lex::tokenText(attr_t)
+                if str::equals(attr_name, "packed"):
+                    is_packed = true
+                elif str::equals(attr_name, "align"):
+                    self.expect(lex::TokenKind::LPAREN, "expected '(' after '@align'")? escape
+                    align_expr = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after '@align' argument")? escape
+                else:
+                    escape self.makeError("unknown declaration attribute (expected @packed or @align)")
+                self.skipSeparators()
+                tok  = self.currentToken()
+                kind = tok.kind
+
             var is_pub = false
             if kind == lex::TokenKind::PUB:
                 self.advance()
                 is_pub = true
                 tok  = self.currentToken()
                 kind = tok.kind
+
+            if (is_packed || align_expr != null) && kind != lex::TokenKind::STRUCT && kind != lex::TokenKind::UNION && kind != lex::TokenKind::OBJECT:
+                escape self.makeError("'@packed' and '@align' can only be applied to struct, union, or object")
 
             if kind == lex::TokenKind::CONST:
                 self.advance()
@@ -1409,12 +1447,13 @@ pub object Parser:
                 Parser::appendEnum(m, ed)
                 return
 
-            if kind == lex::TokenKind::STRUCT:
+            if kind == lex::TokenKind::STRUCT || kind == lex::TokenKind::UNION:
+                val is_union = kind == lex::TokenKind::UNION
                 self.advance()
-                val snt = self.expect(lex::TokenKind::IDENT, "expected struct name")? escape
-                self.expect(lex::TokenKind::COLON, "expected ':' after struct name")? escape
-                self.expect(lex::TokenKind::NEWLINE, "expected newline after 'struct Name:'")? escape
-                self.expect(lex::TokenKind::INDENT, "expected indented struct fields")? escape
+                val snt = self.expect(lex::TokenKind::IDENT, is_union ? "expected union name" : "expected struct name")? escape
+                self.expect(lex::TokenKind::COLON, is_union ? "expected ':' after union name" : "expected ':' after struct name")? escape
+                self.expect(lex::TokenKind::NEWLINE, "expected newline after declaration header")? escape
+                self.expect(lex::TokenKind::INDENT, "expected indented fields")? escape
                 var fh: *ast::FieldDecl = null
                 var ft: *ast::FieldDecl = null
                 while self.currentKind() != lex::TokenKind::DEDENT && self.currentKind() != lex::TokenKind::EOF:
@@ -1437,14 +1476,17 @@ pub object Parser:
                     ft = fd
                     if self.currentKind() == lex::TokenKind::COMMA || self.currentKind() == lex::TokenKind::SEMI || self.currentKind() == lex::TokenKind::NEWLINE:
                         self.advance()
-                self.expect(lex::TokenKind::DEDENT, "expected dedent to close struct")? escape
+                self.expect(lex::TokenKind::DEDENT, "expected dedent to close declaration")? escape
                 val sd = self.ast_ctx.allocator.allocate(sizeof(ast::StructDecl)) cast *ast::StructDecl
-                sd.name      = lex::tokenText(snt)
-                sd.is_pub    = is_pub
-                sd.owner_mod = m
-                sd.fields    = fh
-                sd.file_path = fl
-                sd.line      = ln
+                sd.name       = lex::tokenText(snt)
+                sd.is_pub     = is_pub
+                sd.is_union   = is_union
+                sd.is_packed  = is_packed
+                sd.align_expr = align_expr
+                sd.owner_mod  = m
+                sd.fields     = fh
+                sd.file_path  = fl
+                sd.line       = ln
                 Parser::appendStruct(m, sd)
                 return
 
@@ -1505,12 +1547,14 @@ pub object Parser:
                 self.advance()
                 val ont = self.expect(lex::TokenKind::IDENT, "expected object name")? escape
                 val sd = self.ast_ctx.allocator.allocate(sizeof(ast::StructDecl)) cast *ast::StructDecl
-                sd.name      = lex::tokenText(ont)
-                sd.is_pub    = is_pub
-                sd.is_object = true
-                sd.owner_mod = m
-                sd.file_path = fl
-                sd.line      = ln
+                sd.name       = lex::tokenText(ont)
+                sd.is_pub     = is_pub
+                sd.is_object  = true
+                sd.is_packed  = is_packed
+                sd.align_expr = align_expr
+                sd.owner_mod  = m
+                sd.file_path  = fl
+                sd.line       = ln
 
                 if self.currentKind() == lex::TokenKind::EXTENDS:
                     self.advance()

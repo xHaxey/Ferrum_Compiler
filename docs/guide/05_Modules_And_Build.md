@@ -51,6 +51,7 @@ paths:
 target ferrum:
     entry: "src/Ferrum.fe"
     out: "build/ferrum.exe"
+    subsystem: "console"   // lub "gui" (bez okna konsoli)
 
 selfhost:
     entry: "src/Ferrum.fe"
@@ -95,5 +96,5 @@ tests:
 
 ### Tryb bezpośredniego kompilatora
 ```powershell
-.\build\ferrum.exe <input.fe|input.fir> [-I <dir>] [--mod-cache <file>] [--dump-ir [out.fir]] [--from-ir] [-o <output.exe>]
+.\build\ferrum.exe <input.fe|input.fir> [-I <dir>] [--mod-cache <file>] [--dump-ir [out.fir]] [--from-ir] [--subsystem console|gui] [-o <output.exe>]
 ```

@@ -89,6 +89,8 @@ pub enum ExprKind:
     FIELD
     CAST
     SIZEOF
+    EMBED_BYTES
+    EMBED_SIZE
     BLOCK
     IF
     STRUCT_LIT
@@ -224,6 +226,9 @@ pub struct ConstDecl:
     tref: *TypeRef
     expr: *Expr
     int_val: i64
+    is_rdata: bool
+    rdata_ptr: *u8
+    rdata_len: i64
     ty: *Type
     resolved: i64
     file_path: *u8
@@ -317,6 +322,9 @@ pub struct StructDecl:
     name: *u8
     is_pub: bool
     is_object: bool
+    is_union: bool
+    is_packed: bool
+    align_expr: *Expr
     owner_mod: *Module
     base_mod_alias: *u8
     base_name: *u8

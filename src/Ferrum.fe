@@ -75,6 +75,7 @@ object CompilerDriver:
                 writer.dumpToFile(&ir_program, ir_out)? escape
 
             var emitter = x64emit::X64Emitter::create(&self.arena, diagnostics)
+            emitter.setSubsystem(options.subsystem)
             val exe_buf = emitter.emitProgram(&ir_program)? escape
 
             fs::writeFile(options.output_path, exe_buf.data(), exe_buf.length())? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IO, "ferrum: failed to write output file")

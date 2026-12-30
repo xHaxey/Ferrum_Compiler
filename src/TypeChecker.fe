@@ -3,6 +3,7 @@ module compiler::typeChecker
 import std::mem
 import std::alloc
 import std::str
+import std::fs
 import compiler::diagnostics as diag
 import compiler::lexer as lex
 import compiler::ast
@@ -578,6 +579,70 @@ pub object TypeChecker:
 
         // === Constant evaluator ===
 
+        func readEmbeddedFile(var self, base_file: *u8, rel_path: *u8, line: i64) -> fs::FileContent:
+            val dir = fs::pathDirectoryName(base_file)
+            val full = fs::pathJoin(dir, rel_path)
+            val content = fs::readFileWith(self.allocator, full) catch _ => fs::FileContent { data: null, length: -1 }
+            if content.length < 0:
+                self.reportError(base_file, line, "cannot read embedded file in '@embedBytes'/'@embedSize'")
+                return fs::FileContent { data: "", length: 0 }
+            return content
+
+        func isRDataConstExpr(var self, ex: *ast::Expr) -> bool:
+            val k = ex.kind
+            if k == ast::ExprKind::STR || k == ast::ExprKind::EMBED_BYTES:
+                return true
+            if k == ast::ExprKind::IDENT:
+                val cd = self.findConstQ(ex.mod_alias, ex.str_ptr, ex.file_path, ex.line)
+                if cd != null:
+                    if cd.resolved == 0:
+                        self.resolveConstDecl(cd)
+                    return cd.is_rdata
+            if k == ast::ExprKind::ENUM_VAL:
+                if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
+                    val cd = self.findConstQ(ex.str_ptr, ex.var_name, ex.file_path, ex.line)
+                    if cd != null:
+                        if cd.resolved == 0:
+                            self.resolveConstDecl(cd)
+                        return cd.is_rdata
+            return false
+
+        func evalRDataConstExpr(var self, ex: *ast::Expr, out_ptr: **u8, out_len: *i64):
+            val k = ex.kind
+            val fl = ex.file_path
+            val ln = ex.line
+            if k == ast::ExprKind::STR:
+                *out_ptr = ex.str_ptr
+                *out_len = ex.str_len + 1
+                return
+            if k == ast::ExprKind::EMBED_BYTES:
+                val content = self.readEmbeddedFile(fl, ex.str_ptr, ln)
+                *out_ptr = content.data
+                *out_len = content.length
+                return
+            if k == ast::ExprKind::IDENT:
+                val cd = self.findConstQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if cd != null:
+                    if cd.resolved == 0:
+                        self.resolveConstDecl(cd)
+                    if cd.is_rdata:
+                        *out_ptr = cd.rdata_ptr
+                        *out_len = cd.rdata_len
+                        return
+            if k == ast::ExprKind::ENUM_VAL:
+                if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
+                    val cd = self.findConstQ(ex.str_ptr, ex.var_name, fl, ln)
+                    if cd != null:
+                        if cd.resolved == 0:
+                            self.resolveConstDecl(cd)
+                        if cd.is_rdata:
+                            *out_ptr = cd.rdata_ptr
+                            *out_len = cd.rdata_len
+                            return
+            self.reportError(fl, ln, "expected string or '@embedBytes' constant expression")
+            *out_ptr = ""
+            *out_len = 1
+
         func isFloatConstExpr(var self, ex: *ast::Expr) -> bool:
             val k = ex.kind
             if k == ast::ExprKind::FLOAT:
@@ -673,6 +738,9 @@ pub object TypeChecker:
                 return 0
             if k == ast::ExprKind::SIZEOF:
                 return self.resolveType(ex.tref).size
+            if k == ast::ExprKind::EMBED_SIZE:
+                val content = self.readEmbeddedFile(fl, ex.str_ptr, ln)
+                return content.length
             if k == ast::ExprKind::UNARY:
                 val v = self.evalConstExpr(ex.lhs)
                 if ex.op == lex::TokenKind::MINUS:
@@ -844,8 +912,42 @@ pub object TypeChecker:
             sd.resolved = 1
             val saved_mod = self.current_mod
             self.current_mod = sd.owner_mod
+
+            var explicit_align: i64 = 1
+            if sd.align_expr != null:
+                val av = self.evalConstExpr(sd.align_expr)
+                if av <= 0 || (av & (av - 1)) != 0:
+                    self.reportError(sd.file_path, sd.line, "'@align' value must be a positive power of two")
+                else:
+                    explicit_align = av
+
             var cur_off = 0
             var max_al = 1
+
+            if sd.is_union:
+                var max_sz = 0
+                var fd = sd.fields
+                while fd != null:
+                    val ft = self.resolveType(fd.tref)
+                    self.ensureTypeLayout(ft)
+                    if ft.kind == ast::TypeKind::VOID:
+                        self.reportError(fd.file_path, fd.line, "union field cannot have type void")
+                    val fal = sd.is_packed ? 1 : (ft.align < 1 ? 1 : ft.align)
+                    if fal > max_al:
+                        max_al = fal
+                    fd.ty     = ft
+                    fd.offset = 0
+                    if ft.size > max_sz:
+                        max_sz = ft.size
+                    fd = fd.next
+                if explicit_align > max_al:
+                    max_al = explicit_align
+                val st = sd.ty
+                st.size  = mem::alignUp(max_sz, max_al)
+                st.align = max_al
+                self.current_mod = saved_mod
+                sd.resolved = 2
+                return
 
             if sd.base_name != null:
                 val base = self.findStructQ(sd.base_mod_alias, sd.base_name, sd.file_path, sd.line)
@@ -882,7 +984,7 @@ pub object TypeChecker:
                 self.ensureTypeLayout(ft)
                 if ft.kind == ast::TypeKind::VOID:
                     self.reportError(fd.file_path, fd.line, "struct field cannot have type void")
-                val fal = ft.align < 1 ? 1 : ft.align
+                val fal = sd.is_packed ? 1 : (ft.align < 1 ? 1 : ft.align)
                 if fal > max_al:
                     max_al = fal
                 cur_off = mem::alignUp(cur_off, fal)
@@ -890,6 +992,8 @@ pub object TypeChecker:
                 fd.offset = cur_off
                 cur_off += ft.size
                 fd = fd.next
+            if explicit_align > max_al:
+                max_al = explicit_align
             cur_off = mem::alignUp(cur_off, max_al)
             val st = sd.ty
             st.size  = cur_off
@@ -908,10 +1012,17 @@ pub object TypeChecker:
             self.current_mod = cd.owner_mod
             if cd.tref != null:
                 cd.ty = self.resolveType(cd.tref)
-                if ast::isFloatType(cd.ty):
+                if ast::typesEqual(cd.ty, self.ast_ctx.cstr_type) && self.isRDataConstExpr(cd.expr):
+                    cd.is_rdata = true
+                    self.evalRDataConstExpr(cd.expr, &cd.rdata_ptr, &cd.rdata_len)
+                elif ast::isFloatType(cd.ty):
                     cd.int_val = self.evalFloatConstExpr(cd.expr, cd.ty.kind == ast::TypeKind::F32)
                 else:
                     cd.int_val = self.evalConstExpr(cd.expr)
+            elif self.isRDataConstExpr(cd.expr):
+                cd.ty       = self.ast_ctx.cstr_type
+                cd.is_rdata = true
+                self.evalRDataConstExpr(cd.expr, &cd.rdata_ptr, &cd.rdata_len)
             elif self.isFloatConstExpr(cd.expr):
                 cd.ty      = self.ast_ctx.f64_type
                 cd.int_val = self.evalFloatConstExpr(cd.expr, false)
@@ -1189,6 +1300,17 @@ pub object TypeChecker:
                 ex.int_val = st.size
                 ex.ty      = self.ast_ctx.i64_type
                 return self.ast_ctx.i64_type
+            if k == ast::ExprKind::EMBED_BYTES:
+                val content = self.readEmbeddedFile(fl, ex.str_ptr, ln)
+                ex.str_ptr = content.data
+                ex.str_len = content.length
+                ex.ty      = self.ast_ctx.cstr_type
+                return self.ast_ctx.cstr_type
+            if k == ast::ExprKind::EMBED_SIZE:
+                val content = self.readEmbeddedFile(fl, ex.str_ptr, ln)
+                ex.int_val = content.length
+                ex.ty      = self.ast_ctx.int_lit_type
+                return self.ast_ctx.int_lit_type
 
             if k == ast::ExprKind::ENUM_VAL:
                 if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
@@ -1288,8 +1410,10 @@ pub object TypeChecker:
                     nf += 1
                     fc = fc.next
                 val seen = self.allocator.allocate(nf > 0 ? nf : 1)
+                var init_count = 0
                 var fi = ex.field_inits
                 while fi != null:
+                    init_count += 1
                     var idx = 0
                     var fd = sd.fields
                     var matched: *ast::FieldDecl = null
@@ -1315,9 +1439,15 @@ pub object TypeChecker:
                     fi.field_offset = matched.offset
                     fi.field_ty     = matched.ty
                     fi = fi.next
-                for ci in 0..nf:
-                    if seen[ci] == 0:
-                        self.reportError(fl, ln, "missing field in struct literal")
+                if sd.is_union:
+                    if init_count == 0:
+                        self.reportError(fl, ln, "union literal must initialize exactly one field")
+                    elif init_count > 1:
+                        self.reportError(fl, ln, "union literal cannot initialize more than one field")
+                else:
+                    for ci in 0..nf:
+                        if seen[ci] == 0:
+                            self.reportError(fl, ln, "missing field in struct literal")
                 ex.ty       = sd.ty
                 ex.tmp_disp = self.allocLocalSlot(sd.ty)
                 return sd.ty
@@ -1578,7 +1708,9 @@ pub object TypeChecker:
                 ex.ty = rty
                 if !ast::isScalarType(rty) && rty.kind != ast::TypeKind::VOID:
                     if ex.sym_kind == ast::SymKind::EXTERN:
-                        self.reportError(fl, ln, "extern functions cannot return aggregate types by value")
+                        val is_small_win64_ret = rty.kind == ast::TypeKind::STRUCT && (rty.size == 1 || rty.size == 2 || rty.size == 4 || rty.size == 8)
+                        if !is_small_win64_ret:
+                            self.reportError(fl, ln, "extern functions cannot return aggregate types larger than 8 bytes by value")
                     ex.tmp_disp = self.allocLocalSlot(rty)
                 return rty
 
