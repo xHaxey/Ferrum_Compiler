@@ -1,0 +1,328 @@
+module std::map
+
+import std::alloc
+import std::mem
+import std::option
+import std::str
+
+const SLOT_EMPTY: u8     = 0
+const SLOT_OCCUPIED: u8  = 1
+const SLOT_TOMBSTONE: u8 = 2
+
+const FNV1A_OFFSET_BASIS: u64 = 14695981039346656037
+const FNV1A_PRIME: u64        = 1099511628211
+
+func hashBytesFnv1a(data: *u8, byte_len: i64) -> u64:
+    var h: u64 = FNV1A_OFFSET_BASIS
+    for i in 0..byte_len:
+        h = h ^ (data[i] cast u64)
+        h = h * FNV1A_PRIME
+    return h
+
+func nextPowerOfTwo(n: i64) -> i64:
+    var cap: i64 = 8
+    while cap < n:
+        cap *= 2
+    return cap
+
+struct MapEntry<K, V>:
+    state: u8
+    key: K
+    value: V
+
+pub object HashMap<K, V>:
+    public:
+        func create(allocator: alloc::IAllocator, initial_capacity: i64) -> HashMap<K, V>:
+            val cap = nextPowerOfTwo(initial_capacity)
+            val mem_bytes = cap * sizeof(MapEntry<K, V>)
+            val slots = allocator.allocate(mem_bytes) cast *MapEntry<K, V>
+            mem::fillMemory(slots cast *u8, 0, mem_bytes)
+            return HashMap<K, V> {
+                allocator: allocator,
+                entries: slots,
+                cap: cap,
+                count: 0,
+                used: 0
+            }
+
+        func destroy(var self):
+            if self.entries != null:
+                self.allocator.free(self.entries cast *u8)
+                self.entries = null
+            self.cap   = 0
+            self.count = 0
+            self.used  = 0
+
+        func len(self) -> i64 = self.count
+        func capacity(self) -> i64 = self.cap
+        func isEmpty(self) -> bool = self.count == 0
+
+        func clear(var self):
+            if self.entries != null && self.cap > 0:
+                mem::fillMemory(self.entries cast *u8, 0, self.cap * sizeof(MapEntry<K, V>))
+            self.count = 0
+            self.used  = 0
+
+        func insert(var self, key: K, value: V):
+            if (self.used + 1) * 10 >= self.cap * 7:
+                val next_cap = self.count * 2 < self.cap ? self.cap : self.cap * 2
+                self.rehash(next_cap)
+            val mask = (self.cap - 1) cast u64
+            var idx  = (hashBytesFnv1a((&key) cast *u8, sizeof(K)) & mask) cast i64
+            var first_tomb: i64 = -1
+            while true:
+                val slot = &self.entries[idx]
+                if slot.state == SLOT_EMPTY:
+                    val target = first_tomb >= 0 ? &self.entries[first_tomb] : slot
+                    if first_tomb < 0:
+                        self.used += 1
+                    target.state = SLOT_OCCUPIED
+                    target.key   = key
+                    target.value = value
+                    self.count += 1
+                    return
+                if slot.state == SLOT_TOMBSTONE:
+                    if first_tomb < 0:
+                        first_tomb = idx
+                elif mem::compareMemory((&slot.key) cast *u8, (&key) cast *u8, sizeof(K)) == 0:
+                    slot.value = value
+                    return
+                idx = ((idx + 1) cast u64 & mask) cast i64
+
+        func get(self, key: K) -> option::Option<V>:
+            val ptr = self.getPtr(key)
+            if ptr == null:
+                return option::Option<V>::NONE
+            return option::Option<V>::SOME(*ptr)
+
+        func getPtr(self, key: K) -> *V:
+            if self.count == 0 || self.entries == null:
+                return null
+            val mask = (self.cap - 1) cast u64
+            var idx  = (hashBytesFnv1a((&key) cast *u8, sizeof(K)) & mask) cast i64
+            for probe in 0..self.cap:
+                val slot = &self.entries[idx]
+                if slot.state == SLOT_EMPTY:
+                    return null
+                if slot.state == SLOT_OCCUPIED && mem::compareMemory((&slot.key) cast *u8, (&key) cast *u8, sizeof(K)) == 0:
+                    return &slot.value
+                idx = ((idx + 1) cast u64 & mask) cast i64
+            return null
+
+        func contains(self, key: K) -> bool = self.getPtr(key) != null
+
+        func remove(var self, key: K) -> bool:
+            if self.count == 0 || self.entries == null:
+                return false
+            val mask = (self.cap - 1) cast u64
+            var idx  = (hashBytesFnv1a((&key) cast *u8, sizeof(K)) & mask) cast i64
+            for probe in 0..self.cap:
+                val slot = &self.entries[idx]
+                if slot.state == SLOT_EMPTY:
+                    return false
+                if slot.state == SLOT_OCCUPIED && mem::compareMemory((&slot.key) cast *u8, (&key) cast *u8, sizeof(K)) == 0:
+                    slot.state = SLOT_TOMBSTONE
+                    self.count -= 1
+                    return true
+                idx = ((idx + 1) cast u64 & mask) cast i64
+            return false
+
+    private:
+        allocator: alloc::IAllocator
+        entries: *MapEntry<K, V>
+        cap: i64
+        count: i64
+        used: i64
+
+        func rehash(var self, new_cap: i64):
+            val old_entries = self.entries
+            val old_cap     = self.cap
+            val mem_bytes   = new_cap * sizeof(MapEntry<K, V>)
+            val new_entries = self.allocator.allocate(mem_bytes) cast *MapEntry<K, V>
+            mem::fillMemory(new_entries cast *u8, 0, mem_bytes)
+            self.entries = new_entries
+            self.cap     = new_cap
+            self.count   = 0
+            self.used    = 0
+            for i in 0..old_cap:
+                val old_slot = &old_entries[i]
+                if old_slot.state == SLOT_OCCUPIED:
+                    self.insert(old_slot.key, old_slot.value)
+            if old_entries != null:
+                self.allocator.free(old_entries cast *u8)
+
+struct StringMapEntry<V>:
+    state: u8
+    key_ptr: *u8
+    key_len: i64
+    key_hash: u64
+    value: V
+
+pub object StringMap<V>:
+    public:
+        func create(allocator: alloc::IAllocator, initial_capacity: i64) -> StringMap<V>:
+            val cap = nextPowerOfTwo(initial_capacity)
+            val mem_bytes = cap * sizeof(StringMapEntry<V>)
+            val slots = allocator.allocate(mem_bytes) cast *StringMapEntry<V>
+            mem::fillMemory(slots cast *u8, 0, mem_bytes)
+            return StringMap<V> {
+                allocator: allocator,
+                entries: slots,
+                cap: cap,
+                count: 0,
+                used: 0
+            }
+
+        func destroy(var self):
+            if self.entries != null:
+                for i in 0..self.cap:
+                    val slot = &self.entries[i]
+                    if slot.state == SLOT_OCCUPIED && slot.key_ptr != null:
+                        self.allocator.free(slot.key_ptr)
+                self.allocator.free(self.entries cast *u8)
+                self.entries = null
+            self.cap   = 0
+            self.count = 0
+            self.used  = 0
+
+        func len(self) -> i64 = self.count
+        func capacity(self) -> i64 = self.cap
+        func isEmpty(self) -> bool = self.count == 0
+
+        func clear(var self):
+            if self.entries != null:
+                for i in 0..self.cap:
+                    val slot = &self.entries[i]
+                    if slot.state == SLOT_OCCUPIED && slot.key_ptr != null:
+                        self.allocator.free(slot.key_ptr)
+                mem::fillMemory(self.entries cast *u8, 0, self.cap * sizeof(StringMapEntry<V>))
+            self.count = 0
+            self.used  = 0
+
+        func insertSlice(var self, key: []u8, value: V):
+            if (self.used + 1) * 10 >= self.cap * 7:
+                val next_cap = self.count * 2 < self.cap ? self.cap : self.cap * 2
+                self.rehash(next_cap)
+            val h = hashBytesFnv1a(key.ptr, key.len)
+            val mask = (self.cap - 1) cast u64
+            var idx  = (h & mask) cast i64
+            var first_tomb: i64 = -1
+            while true:
+                val slot = &self.entries[idx]
+                if slot.state == SLOT_EMPTY:
+                    val target = first_tomb >= 0 ? &self.entries[first_tomb] : slot
+                    if first_tomb < 0:
+                        self.used += 1
+                    val key_copy = self.allocator.allocate(key.len + 1)
+                    if key.len > 0:
+                        mem::copyMemory(key_copy, key.ptr, key.len)
+                    key_copy[key.len] = 0
+                    target.state    = SLOT_OCCUPIED
+                    target.key_ptr  = key_copy
+                    target.key_len  = key.len
+                    target.key_hash = h
+                    target.value    = value
+                    self.count += 1
+                    return
+                if slot.state == SLOT_TOMBSTONE:
+                    if first_tomb < 0:
+                        first_tomb = idx
+                elif slot.key_hash == h && slot.key_len == key.len && (key.len == 0 || mem::compareMemory(slot.key_ptr, key.ptr, key.len) == 0):
+                    slot.value = value
+                    return
+                idx = ((idx + 1) cast u64 & mask) cast i64
+
+        func insert(var self, key: *u8, value: V):
+            val n = str::length(key)
+            self.insertSlice(key[0..n], value)
+
+        func getPtrSlice(self, key: []u8) -> *V:
+            if self.count == 0 || self.entries == null:
+                return null
+            val h = hashBytesFnv1a(key.ptr, key.len)
+            val mask = (self.cap - 1) cast u64
+            var idx  = (h & mask) cast i64
+            for probe in 0..self.cap:
+                val slot = &self.entries[idx]
+                if slot.state == SLOT_EMPTY:
+                    return null
+                if slot.state == SLOT_OCCUPIED && slot.key_hash == h && slot.key_len == key.len && (key.len == 0 || mem::compareMemory(slot.key_ptr, key.ptr, key.len) == 0):
+                    return &slot.value
+                idx = ((idx + 1) cast u64 & mask) cast i64
+            return null
+
+        func getPtr(self, key: *u8) -> *V:
+            val n = str::length(key)
+            return self.getPtrSlice(key[0..n])
+
+        func getSlice(self, key: []u8) -> option::Option<V>:
+            val ptr = self.getPtrSlice(key)
+            if ptr == null:
+                return option::Option<V>::NONE
+            return option::Option<V>::SOME(*ptr)
+
+        func get(self, key: *u8) -> option::Option<V>:
+            val n = str::length(key)
+            return self.getSlice(key[0..n])
+
+        func containsSlice(self, key: []u8) -> bool = self.getPtrSlice(key) != null
+        func contains(self, key: *u8) -> bool = self.getPtr(key) != null
+
+        func removeSlice(var self, key: []u8) -> bool:
+            if self.count == 0 || self.entries == null:
+                return false
+            val h = hashBytesFnv1a(key.ptr, key.len)
+            val mask = (self.cap - 1) cast u64
+            var idx  = (h & mask) cast i64
+            for probe in 0..self.cap:
+                val slot = &self.entries[idx]
+                if slot.state == SLOT_EMPTY:
+                    return false
+                if slot.state == SLOT_OCCUPIED && slot.key_hash == h && slot.key_len == key.len && (key.len == 0 || mem::compareMemory(slot.key_ptr, key.ptr, key.len) == 0):
+                    if slot.key_ptr != null:
+                        self.allocator.free(slot.key_ptr)
+                        slot.key_ptr = null
+                    slot.state = SLOT_TOMBSTONE
+                    self.count -= 1
+                    return true
+                idx = ((idx + 1) cast u64 & mask) cast i64
+            return false
+
+        func remove(var self, key: *u8) -> bool:
+            val n = str::length(key)
+            return self.removeSlice(key[0..n])
+
+    private:
+        allocator: alloc::IAllocator
+        entries: *StringMapEntry<V>
+        cap: i64
+        count: i64
+        used: i64
+
+        func rehash(var self, new_cap: i64):
+            val old_entries = self.entries
+            val old_cap     = self.cap
+            val mem_bytes   = new_cap * sizeof(StringMapEntry<V>)
+            val new_entries = self.allocator.allocate(mem_bytes) cast *StringMapEntry<V>
+            mem::fillMemory(new_entries cast *u8, 0, mem_bytes)
+            self.entries = new_entries
+            self.cap     = new_cap
+            self.count   = 0
+            self.used    = 0
+            val mask     = (new_cap - 1) cast u64
+            for i in 0..old_cap:
+                val old_slot = &old_entries[i]
+                if old_slot.state == SLOT_OCCUPIED:
+                    var idx = (old_slot.key_hash & mask) cast i64
+                    while self.entries[idx].state == SLOT_OCCUPIED:
+                        idx = ((idx + 1) cast u64 & mask) cast i64
+                    val dst = &self.entries[idx]
+                    dst.state    = SLOT_OCCUPIED
+                    dst.key_ptr  = old_slot.key_ptr
+                    dst.key_len  = old_slot.key_len
+                    dst.key_hash = old_slot.key_hash
+                    dst.value    = old_slot.value
+                    self.count += 1
+                    self.used  += 1
+            if old_entries != null:
+                self.allocator.free(old_entries cast *u8)

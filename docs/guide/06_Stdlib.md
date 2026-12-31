@@ -89,3 +89,16 @@ pub struct FileContent:
 - **`std::utf` (`std/Utf.fe`):** kodowanie i dekodowanie UTF-8 (`decodeUtf8`, `encodeUtf8`, `utf8CharLength`, `isUtf8Continuation`, `utf8NextCharOffset`, `utf8PrevCharOffset`, `utf8CodepointCount`, `REPLACEMENT_CHAR = 0xFFFD`) oraz konwersje UTF-8 ↔ UTF-16 z obsługą par surogatów pod Win32 `W`-API (`utf8ToUtf16`, `cstrToUtf16`, `utf16ToUtf8`, `utf16Length`).
 - **`std::time` (`std/Time.fe`):** monotoniczny zegar wysokiej rozdzielczości na `QueryPerformanceCounter` (`monotonicTicks`, `tickFrequency`, `monotonicSeconds`, `monotonicMillis`, `sleepMillis`) oraz obiekt `Instant` (`Instant::now()`, `ticksSince`, `secondsSince`, `millisSince`, `microsSince`, `elapsedSeconds`, `elapsedMillis`, `elapsedMicros`).
 - **`std::math` (`std/Math.fe`):** matematyka skalarna IEEE-754 w czystym Ferrum (bez `msvcrt`): stałe (`PI`, `TAU`, `HALF_PI`, `QUARTER_PI`, `E`, `LN2`, `SQRT2`, `DEG_TO_RAD`, `RAD_TO_DEG` + warianty `*_F32`), klasyfikacja (`isNaN`, `isInfinite`, `isFinite`), podstawowe (`abs`, `min`, `max`, `clamp`, `sign`, `lerp`, `inverseLerp`, `smoothstep`), zaokrąglenia (`floor`, `ceil`, `round`, `trunc`, `fract`, `fmod`), analityczne (`sqrt`, `sin`, `cos`, `tan`, `atan`, `atan2`, `exp`, `ln`, `pow` + warianty `*F32`) oraz całkowite (`absI64`, `minI64`, `maxI64`, `clampI64`, `absI32`, `minI32`, `maxI32`, `clampI32`).
+
+---
+
+## 7. Kolekcje generyczne (`std::option`, `std::vec`, `std::string`, `std::map`)
+
+Wszystkie kolekcje przyjmują jawny `alloc::IAllocator` i udostępniają widok `[]T`:
+
+- **`std::option` (`std/Option.fe`):** `Option<T>` (`NONE`, `SOME(T)`).
+- **`std::vec` (`std/Vec.fe`):** dynamiczna tablica `Vec<T>` (`create`, `destroy`, `clear`, `reserve`, `push`, `pop`, `get`, `getPtr`, `set`, `insert`, `remove`, `swapRemove`, `asSlice`, `len`, `capacity`, `isEmpty`, `data`).
+- **`std::string` (`std/String.fe`):** własnościowy napis UTF-8 `String` zawsze zakończony `\0` (`create`, `fromSlice`, `fromCString`, `destroy`, `clear`, `reserve`, `pushByte`, `pushCodepoint`, `pushSlice`, `pushCString`, `pushI64`, `insertSlice`, `removeRange`, `asSlice`, `asCString`, `byteAt`, `equalsSlice`, `equalsCString`, `len`, `capacity`, `isEmpty`).
+- **`std::map` (`std/Map.fe`):**
+  - `HashMap<K, V>` (open addressing + FNV-1a dla kluczy wartościowych i struktur: `create`, `destroy`, `clear`, `insert`, `get`, `getPtr`, `contains`, `remove`, `len`, `capacity`, `isEmpty`).
+  - `StringMap<V>` (mapa po zawartości kluczy tekstowych `[]u8` / `*u8` z własnością kopii kluczy: `create`, `destroy`, `clear`, `insert`, `insertSlice`, `get`, `getSlice`, `getPtr`, `getPtrSlice`, `contains`, `containsSlice`, `remove`, `removeSlice`, `len`, `capacity`, `isEmpty`).

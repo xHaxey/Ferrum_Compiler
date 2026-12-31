@@ -116,6 +116,11 @@ tests:
         exit: 42
         ir_roundtrip: true
 
+    test "21_std_collections":
+        src: "tests/21_std_collections.fe"
+        exit: 42
+        ir_roundtrip: true
+
     test "err_immutable":
         src: "tests/err_immutable.fe"
         expect_error: "immutable"

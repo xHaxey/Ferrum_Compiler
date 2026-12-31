@@ -1,0 +1,117 @@
+module std::vec
+
+import std::alloc
+import std::io
+import std::option
+
+pub object Vec<T>:
+    public:
+        func create(allocator: alloc::IAllocator, initial_capacity: i64) -> Vec<T>:
+            var cap = initial_capacity
+            var ptr: *T = null
+            if cap > 0:
+                ptr = allocator.allocate(cap * sizeof(T)) cast *T
+            else:
+                cap = 0
+            return Vec<T> {
+                allocator: allocator,
+                data_ptr: ptr,
+                length: 0,
+                cap: cap
+            }
+
+        func destroy(var self):
+            if self.data_ptr != null:
+                self.allocator.free(self.data_ptr cast *u8)
+                self.data_ptr = null
+            self.length = 0
+            self.cap    = 0
+
+        func len(self) -> i64 = self.length
+        func capacity(self) -> i64 = self.cap
+        func isEmpty(self) -> bool = self.length == 0
+        func data(self) -> *T = self.data_ptr
+
+        func asSlice(self) -> []T:
+            return self.data_ptr[0..self.length]
+
+        func clear(var self):
+            self.length = 0
+
+        func reserve(var self, min_capacity: i64):
+            if min_capacity <= self.cap:
+                return
+            var new_cap = self.cap > 0 ? self.cap * 2 : 8
+            while new_cap < min_capacity:
+                new_cap *= 2
+            val elem_size = sizeof(T)
+            val new_bytes = new_cap * elem_size
+            if self.data_ptr == null:
+                self.data_ptr = self.allocator.allocate(new_bytes) cast *T
+            else:
+                self.data_ptr = self.allocator.reallocate(self.data_ptr cast *u8, self.cap * elem_size, new_bytes) cast *T
+            self.cap = new_cap
+
+        func push(var self, value: T):
+            if self.length >= self.cap:
+                self.reserve(self.length + 1)
+            self.data_ptr[self.length] = value
+            self.length += 1
+
+        func pop(var self) -> option::Option<T>:
+            if self.length == 0:
+                return option::Option<T>::NONE
+            self.length -= 1
+            return option::Option<T>::SOME(self.data_ptr[self.length])
+
+        func get(self, index: i64) -> option::Option<T>:
+            if index < 0 || index >= self.length:
+                return option::Option<T>::NONE
+            return option::Option<T>::SOME(self.data_ptr[index])
+
+        func getPtr(self, index: i64) -> *T:
+            if index < 0 || index >= self.length:
+                return null
+            return &self.data_ptr[index]
+
+        func set(var self, index: i64, value: T):
+            if index < 0 || index >= self.length:
+                io::panic("Vec::set: index out of bounds")
+            self.data_ptr[index] = value
+
+        func insert(var self, index: i64, value: T):
+            if index < 0 || index > self.length:
+                io::panic("Vec::insert: index out of bounds")
+            if self.length >= self.cap:
+                self.reserve(self.length + 1)
+            var i = self.length
+            while i > index:
+                self.data_ptr[i] = self.data_ptr[i - 1]
+                i -= 1
+            self.data_ptr[index] = value
+            self.length += 1
+
+        func remove(var self, index: i64) -> T:
+            if index < 0 || index >= self.length:
+                io::panic("Vec::remove: index out of bounds")
+            val removed = self.data_ptr[index]
+            val last = self.length - 1
+            for i in index..last:
+                self.data_ptr[i] = self.data_ptr[i + 1]
+            self.length = last
+            return removed
+
+        func swapRemove(var self, index: i64) -> T:
+            if index < 0 || index >= self.length:
+                io::panic("Vec::swapRemove: index out of bounds")
+            val removed = self.data_ptr[index]
+            self.length -= 1
+            if index < self.length:
+                self.data_ptr[index] = self.data_ptr[self.length]
+            return removed
+
+    private:
+        allocator: alloc::IAllocator
+        data_ptr: *T
+        length: i64
+        cap: i64

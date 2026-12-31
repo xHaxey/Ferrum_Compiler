@@ -1,0 +1,161 @@
+module std::string
+
+import std::alloc
+import std::io
+import std::mem
+import std::str
+import std::utf
+
+pub object String:
+    public:
+        func create(allocator: alloc::IAllocator, initial_capacity: i64) -> String:
+            val cap = initial_capacity > 16 ? initial_capacity : 16
+            val buf = allocator.allocate(cap)
+            buf[0] = 0
+            return String {
+                allocator: allocator,
+                data_ptr: buf,
+                length: 0,
+                cap: cap
+            }
+
+        func fromSlice(allocator: alloc::IAllocator, bytes: []u8) -> String:
+            var s = String::create(allocator, bytes.len + 1)
+            s.pushSlice(bytes)
+            return s
+
+        func fromCString(allocator: alloc::IAllocator, text: *u8) -> String:
+            val n = str::length(text)
+            var s = String::create(allocator, n + 1)
+            if n > 0:
+                s.pushSlice(text[0..n])
+            return s
+
+        func destroy(var self):
+            if self.data_ptr != null:
+                self.allocator.free(self.data_ptr)
+                self.data_ptr = null
+            self.length = 0
+            self.cap    = 0
+
+        func len(self) -> i64 = self.length
+        func capacity(self) -> i64 = self.cap
+        func isEmpty(self) -> bool = self.length == 0
+        func asCString(self) -> *u8 = self.data_ptr
+
+        func asSlice(self) -> []u8:
+            return self.data_ptr[0..self.length]
+
+        func byteAt(self, index: i64) -> u8:
+            if index < 0 || index >= self.length:
+                io::panic("String::byteAt: index out of bounds")
+            return self.data_ptr[index]
+
+        func clear(var self):
+            self.length = 0
+            if self.data_ptr != null:
+                self.data_ptr[0] = 0
+
+        func reserve(var self, min_capacity: i64):
+            val needed = min_capacity + 1
+            if needed <= self.cap:
+                return
+            var new_cap = self.cap > 0 ? self.cap * 2 : 32
+            while new_cap < needed:
+                new_cap *= 2
+            if self.data_ptr == null:
+                self.data_ptr = self.allocator.allocate(new_cap)
+            else:
+                self.data_ptr = self.allocator.reallocate(self.data_ptr, self.cap, new_cap)
+            self.cap = new_cap
+
+        func pushByte(var self, byte: u8):
+            self.reserve(self.length + 1)
+            self.data_ptr[self.length] = byte
+            self.length += 1
+            self.data_ptr[self.length] = 0
+
+        func pushCodepoint(var self, codepoint: u32):
+            var tmp: [u8; 4]
+            val n = utf::encodeUtf8(codepoint, tmp cast *u8)
+            self.pushSlice(tmp[0..n])
+
+        func pushSlice(var self, bytes: []u8):
+            if bytes.len <= 0:
+                return
+            self.reserve(self.length + bytes.len)
+            mem::copyMemory(&self.data_ptr[self.length], bytes.ptr, bytes.len)
+            self.length += bytes.len
+            self.data_ptr[self.length] = 0
+
+        func pushCString(var self, text: *u8):
+            val n = str::length(text)
+            if n > 0:
+                self.pushSlice(text[0..n])
+
+        func pushI64(var self, value: i64):
+            if value == 0:
+                self.pushByte('0')
+                return
+            var mag: u64 = 0
+            if value < 0:
+                self.pushByte('-')
+                mag = (0 cast u64) - (value cast u64)
+            else:
+                mag = value cast u64
+            var digits: [u8; 24]
+            var count = 0
+            while mag > 0:
+                digits[count] = ('0' cast u8) + ((mag % 10) cast u8)
+                mag /= 10
+                count += 1
+            var i = count
+            while i > 0:
+                i -= 1
+                self.pushByte(digits[i])
+
+        func insertSlice(var self, byte_offset: i64, bytes: []u8):
+            if byte_offset < 0 || byte_offset > self.length:
+                io::panic("String::insertSlice: offset out of bounds")
+            if bytes.len <= 0:
+                return
+            self.reserve(self.length + bytes.len)
+            var i = self.length
+            while i > byte_offset:
+                self.data_ptr[i + bytes.len - 1] = self.data_ptr[i - 1]
+                i -= 1
+            mem::copyMemory(&self.data_ptr[byte_offset], bytes.ptr, bytes.len)
+            self.length += bytes.len
+            self.data_ptr[self.length] = 0
+
+        func removeRange(var self, start: i64, end: i64):
+            if start < 0 || end < start || end > self.length:
+                io::panic("String::removeRange: range out of bounds")
+            val delta = end - start
+            if delta == 0:
+                return
+            for i in end..self.length:
+                self.data_ptr[i - delta] = self.data_ptr[i]
+            self.length -= delta
+            self.data_ptr[self.length] = 0
+
+        func equalsSlice(self, other: []u8) -> bool:
+            if self.length != other.len:
+                return false
+            if self.length == 0:
+                return true
+            return mem::compareMemory(self.data_ptr, other.ptr, self.length) == 0
+
+        func equalsCString(self, other: *u8) -> bool:
+            val n = str::length(other)
+            if self.length != n:
+                return false
+            if n == 0:
+                return true
+            return mem::compareMemory(self.data_ptr, other, n) == 0
+
+    private:
+        allocator: alloc::IAllocator
+        data_ptr: *u8
+        length: i64
+        cap: i64

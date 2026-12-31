@@ -1,0 +1,5 @@
+module std::option
+
+pub enum Option<T>:
+    NONE
+    SOME(T)
