@@ -360,6 +360,42 @@ pub object X64Emitter:
                     asm.emitStoreMemReg(ptr_reg, val_reg, inst.aux)
                     continue
 
+                if op == ir::IrOp::ATOMIC_LOAD:
+                    val ptr_reg = self.readVReg(asm, inst.src1, x64::REG_RAX)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitLoadRegMem(target_reg, ptr_reg, inst.aux)
+                    asm.emitMfence()
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::ATOMIC_STORE:
+                    val ptr_reg = self.readVReg(asm, inst.src1, x64::REG_RCX)
+                    self.loadVRegInto(asm, inst.src2, x64::REG_RAX)
+                    asm.emitXchgMemReg(ptr_reg, x64::REG_RAX, inst.aux)
+                    continue
+
+                if op == ir::IrOp::ATOMIC_XADD:
+                    val ptr_reg = self.readVReg(asm, inst.src1, x64::REG_RCX)
+                    self.loadVRegInto(asm, inst.src2, x64::REG_RAX)
+                    asm.emitLockXaddMemReg(ptr_reg, x64::REG_RAX, inst.aux)
+                    self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
+                if op == ir::IrOp::ATOMIC_CAS:
+                    self.loadVRegInto(asm, inst.src1, x64::REG_R11)
+                    self.loadVRegInto(asm, inst.src2, x64::REG_RAX)
+                    self.loadVRegInto(asm, program.call_args[inst.arg_start], x64::REG_RCX)
+                    asm.emitLockCmpxchgMemReg(x64::REG_R11, x64::REG_RCX, inst.aux)
+                    asm.emitSetccAl(x64::CC_E)
+                    val dst_reg = self.reg_alloc.physRegFor(dst)
+                    val target_reg = dst_reg >= 0 ? dst_reg : x64::REG_RAX
+                    asm.emitMovzxRegAl(target_reg)
+                    if dst_reg < 0:
+                        self.storeVRegFrom(asm, dst, x64::REG_RAX)
+                    continue
+
                 if op == ir::IrOp::COPY_BYTES:
                     self.loadVRegInto(asm, inst.src1, x64::REG_RCX)
                     self.loadVRegInto(asm, inst.src2, x64::REG_RAX)

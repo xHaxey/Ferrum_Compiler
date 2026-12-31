@@ -131,6 +131,8 @@ pub struct Token:
     data: TokenData
     file_path: *u8
     line: i64
+    col: i64
+    span_len: i64
 
 pub func tokenText(token: *Token) -> *u8:
     return match token.data:
@@ -159,7 +161,9 @@ pub object Lexer:
                 allocator: allocator,
                 diagnostics: diagnostics,
                 include_depth: 0,
-                string_scratch: allocator.allocate(MAX_STRING_BYTES)
+                string_scratch: allocator.allocate(MAX_STRING_BYTES),
+                cur_col: 0,
+                cur_span: 1
             }
 
         func reset(var self):
@@ -177,6 +181,8 @@ pub object Lexer:
         diagnostics: *diag::DiagnosticBag
         include_depth: i64
         string_scratch: *u8
+        cur_col: i64
+        cur_span: i64
 
         func emitData(var self, kind: TokenKind, data: TokenData, file_path: *u8, line: i64):
             if self.token_count >= MAX_TOKENS:
@@ -188,6 +194,8 @@ pub object Lexer:
             tok.data      = data
             tok.file_path = file_path
             tok.line      = line
+            tok.col       = self.cur_col
+            tok.span_len  = self.cur_span
 
         func emitSimple(var self, kind: TokenKind, file_path: *u8, line: i64) =
             self.emitData(kind, TokenData::NONE, file_path, line)
@@ -313,7 +321,7 @@ pub object Lexer:
                 return TokenKind::VOID
             return TokenKind::IDENT
 
-        func skipBlockComment(var self, source: *u8, var pos: i64, line_ptr: *i64, path: *u8) -> i64:
+        func skipBlockComment(var self, source: *u8, var pos: i64, line_ptr: *i64, line_start_ptr: *i64, path: *u8) -> i64:
             val start_line = *line_ptr
             var depth = 1
             pos += 2
@@ -327,6 +335,7 @@ pub object Lexer:
                 else:
                     if source[pos] == '\n':
                         *line_ptr += 1
+                        *line_start_ptr = pos + 1
                     pos += 1
             if depth != 0:
                 self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, start_line, "unterminated block comment '/*'")
@@ -351,6 +360,7 @@ pub object Lexer:
 
             var pos = 0
             var line = 1
+            var line_start = 0
             var paren_depth = 0
             var at_line_start = true
             var line_has_token = false
@@ -377,6 +387,7 @@ pub object Lexer:
                     if first_ch == '\n':
                         pos += 1
                         line += 1
+                        line_start = pos
                         continue
                     if first_ch == '/' && source[pos + 1] == '/':
                         pos += 2
@@ -385,7 +396,7 @@ pub object Lexer:
                         continue
                     if first_ch == '/' && source[pos + 1] == '*':
                         while source[pos] == '/' && source[pos + 1] == '*':
-                            pos = self.skipBlockComment(source, pos, &line, path)
+                            pos = self.skipBlockComment(source, pos, &line, &line_start, path)
                             while source[pos] == ' ' || source[pos] == '\t' || source[pos] == '\r':
                                 pos += 1
                         if source[pos] == '\n' || source[pos] == 0 || (source[pos] == '/' && source[pos + 1] == '/'):
@@ -441,8 +452,11 @@ pub object Lexer:
                 if ch == '\n':
                     pos += 1
                     line += 1
+                    line_start = pos
                     if paren_depth == 0:
                         if line_has_token:
+                            self.cur_col  = 0
+                            self.cur_span = 1
                             self.emitSimple(TokenKind::NEWLINE, path, line - 1)
                             line_has_token = false
                         at_line_start = true
@@ -453,10 +467,13 @@ pub object Lexer:
                         pos += 1
                     continue
                 if ch == '/' && source[pos + 1] == '*':
-                    pos = self.skipBlockComment(source, pos, &line, path)
+                    pos = self.skipBlockComment(source, pos, &line, &line_start, path)
                     continue
 
                 line_has_token = true
+                val tok_start = pos
+                self.cur_col  = (tok_start - line_start) + 1
+                self.cur_span = 1
 
                 if ch == '"':
                     pos += 1
@@ -482,6 +499,7 @@ pub object Lexer:
                         self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "unterminated string literal")
                         continue
                     pos += 1
+                    self.cur_span = pos - tok_start
                     val copied = str::duplicateSliceWith(self.allocator, self.string_scratch, str_len)
                     self.emitData(TokenKind::STRING, TokenData::TEXT(copied, str_len), path, line)
                     continue
@@ -559,8 +577,10 @@ pub object Lexer:
                         if is_float:
                             val flen = pos - num_start
                             val ftext = str::duplicateSliceWith(self.allocator, &source[num_start], flen)
+                            self.cur_span = flen
                             self.emitData(TokenKind::FLOAT, TokenData::TEXT(ftext, flen), path, line)
                             continue
+                    self.cur_span = pos - tok_start
                     self.emitData(TokenKind::INT, TokenData::NUM(value), path, line)
                     continue
 
@@ -571,6 +591,7 @@ pub object Lexer:
                     val id_len = pos - id_start
                     val id_text = str::duplicateSliceWith(self.allocator, &source[id_start], id_len)
                     val kind = Lexer::lookupKeyword(id_text)
+                    self.cur_span = id_len
                     self.emitData(kind, TokenData::TEXT(id_text, id_len), path, line)
                     continue
 
@@ -578,54 +599,54 @@ pub object Lexer:
                 val c3 = c2 != 0 ? source[pos + 2] : 0
 
                 if ch == '.' && c2 == '.' && c3 == '=':
-                    self.emitSimple(TokenKind::DOT_DOT_EQ, path, line); pos += 3; continue
+                    self.cur_span = 3; self.emitSimple(TokenKind::DOT_DOT_EQ, path, line); pos += 3; continue
                 if ch == '<' && c2 == '<' && c3 == '=':
-                    self.emitSimple(TokenKind::SHL_EQ, path, line); pos += 3; continue
+                    self.cur_span = 3; self.emitSimple(TokenKind::SHL_EQ, path, line); pos += 3; continue
                 if ch == '>' && c2 == '>' && c3 == '=':
-                    self.emitSimple(TokenKind::SHR_EQ, path, line); pos += 3; continue
+                    self.cur_span = 3; self.emitSimple(TokenKind::SHR_EQ, path, line); pos += 3; continue
 
                 if ch == '.' && c2 == '.':
-                    self.emitSimple(TokenKind::DOT_DOT, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::DOT_DOT, path, line); pos += 2; continue
                 if ch == ':' && c2 == ':':
-                    self.emitSimple(TokenKind::COLON_COLON, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::COLON_COLON, path, line); pos += 2; continue
                 if ch == '-' && c2 == '>':
-                    self.emitSimple(TokenKind::ARROW, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::ARROW, path, line); pos += 2; continue
                 if ch == '=' && c2 == '>':
-                    self.emitSimple(TokenKind::FAT_ARROW, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::FAT_ARROW, path, line); pos += 2; continue
                 if ch == '|' && c2 == '>':
-                    self.emitSimple(TokenKind::PIPE_GT, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::PIPE_GT, path, line); pos += 2; continue
                 if ch == '=' && c2 == '=':
-                    self.emitSimple(TokenKind::EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::EQ, path, line); pos += 2; continue
                 if ch == '!' && c2 == '=':
-                    self.emitSimple(TokenKind::NE, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::NE, path, line); pos += 2; continue
                 if ch == '<' && c2 == '=':
-                    self.emitSimple(TokenKind::LE, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::LE, path, line); pos += 2; continue
                 if ch == '<' && c2 == '<':
-                    self.emitSimple(TokenKind::SHL, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::SHL, path, line); pos += 2; continue
                 if ch == '>' && c2 == '=':
-                    self.emitSimple(TokenKind::GE, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::GE, path, line); pos += 2; continue
                 if ch == '>' && c2 == '>':
-                    self.emitSimple(TokenKind::SHR, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::SHR, path, line); pos += 2; continue
                 if ch == '&' && c2 == '&':
-                    self.emitSimple(TokenKind::AND, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::AND, path, line); pos += 2; continue
                 if ch == '|' && c2 == '|':
-                    self.emitSimple(TokenKind::OR, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::OR, path, line); pos += 2; continue
                 if ch == '+' && c2 == '=':
-                    self.emitSimple(TokenKind::PLUS_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::PLUS_EQ, path, line); pos += 2; continue
                 if ch == '-' && c2 == '=':
-                    self.emitSimple(TokenKind::MINUS_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::MINUS_EQ, path, line); pos += 2; continue
                 if ch == '*' && c2 == '=':
-                    self.emitSimple(TokenKind::STAR_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::STAR_EQ, path, line); pos += 2; continue
                 if ch == '/' && c2 == '=':
-                    self.emitSimple(TokenKind::SLASH_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::SLASH_EQ, path, line); pos += 2; continue
                 if ch == '%' && c2 == '=':
-                    self.emitSimple(TokenKind::PERCENT_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::PERCENT_EQ, path, line); pos += 2; continue
                 if ch == '&' && c2 == '=':
-                    self.emitSimple(TokenKind::AMP_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::AMP_EQ, path, line); pos += 2; continue
                 if ch == '|' && c2 == '=':
-                    self.emitSimple(TokenKind::PIPE_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::PIPE_EQ, path, line); pos += 2; continue
                 if ch == '^' && c2 == '=':
-                    self.emitSimple(TokenKind::CARET_EQ, path, line); pos += 2; continue
+                    self.cur_span = 2; self.emitSimple(TokenKind::CARET_EQ, path, line); pos += 2; continue
 
                 pos += 1
                 match ch:
@@ -669,7 +690,7 @@ pub object Lexer:
                     '!' => self.emitSimple(TokenKind::BANG,     path, line)
                     '<' => self.emitSimple(TokenKind::LT,       path, line)
                     '>' => self.emitSimple(TokenKind::GT,       path, line)
-                    _   => self.diagnostics.reportError(diag::ErrorPhase::LEXER, path, line, "unexpected character")
+                    _   => self.diagnostics.reportErrorAt(diag::ErrorPhase::LEXER, path, line, self.cur_col, 1, "unexpected character")
 
             if line_has_token:
                 self.emitSimple(TokenKind::NEWLINE, path, line)

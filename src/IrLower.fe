@@ -369,9 +369,40 @@ pub object IrLowerer:
             if k == ast::ExprKind::NULL:
                 return self.program.emitConst(0)
 
-            if k == ast::ExprKind::STR:
+            if k == ast::ExprKind::STR || k == ast::ExprKind::CURRENT_FUNC:
                 val rid = self.program.addRData(ex.str_ptr, ex.str_len + 1)
                 return self.program.emitAddrRData(rid)
+
+            if k == ast::ExprKind::ASSERT:
+                val v_cond = self.genExpr(ex.lhs)
+                val lbl_ok = self.program.newLabel()
+                self.program.emitBrNZ(v_cond, lbl_ok)
+                var bb = alloc::ByteBuffer::create(self.allocator, 128)
+                bb.writeCString("in ")
+                bb.writeCString(ex.str_ptr != null ? ex.str_ptr : "<global>")
+                bb.writeCString(": assertion failed")
+                if ex.rhs != null && ex.rhs.kind == ast::ExprKind::STR:
+                    bb.writeCString(": ")
+                    bb.writeCString(ex.rhs.str_ptr)
+                self.emitBoundsPanicCall(ex.file_path, ex.line, bb.asCString())
+                self.program.emitLabel(lbl_ok)
+                return -1
+
+            if k == ast::ExprKind::ATOMIC:
+                val v_ptr = self.genExpr(ex.lhs)
+                val elem_ty = ex.lhs.ty.elem
+                val width = elem_ty.size
+                val akind = ex.int_val
+                if akind == 0:
+                    return self.normalizeScalarVReg(self.program.emitAtomicLoad(v_ptr, width), elem_ty)
+                val v_rhs = self.genExpr(ex.rhs)
+                if akind == 1:
+                    self.program.emitAtomicStore(v_ptr, v_rhs, width)
+                    return -1
+                if akind == 2:
+                    return self.normalizeScalarVReg(self.program.emitAtomicXadd(v_ptr, v_rhs, width), elem_ty)
+                val v_des = self.genExpr(ex.extra)
+                return self.program.emitAtomicCas(v_ptr, v_rhs, v_des, width)
 
             if k == ast::ExprKind::EMBED_BYTES:
                 val rid = self.program.addRData(ex.str_ptr, ex.str_len)

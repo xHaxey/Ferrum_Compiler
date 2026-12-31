@@ -33,6 +33,18 @@ pub extern "kernel32.dll" func GetExitCodeProcess(process_handle: *u8, out_exit_
 pub extern "kernel32.dll" func QueryPerformanceCounter(out_count: *i64) -> u32
 pub extern "kernel32.dll" func QueryPerformanceFrequency(out_freq: *i64) -> u32
 pub extern "kernel32.dll" func Sleep(milliseconds: u32)
+pub extern "kernel32.dll" func InitializeSRWLock(lock: *u64)
+pub extern "kernel32.dll" func AcquireSRWLockExclusive(lock: *u64)
+pub extern "kernel32.dll" func ReleaseSRWLockExclusive(lock: *u64)
+pub extern "kernel32.dll" func TryAcquireSRWLockExclusive(lock: *u64) -> u8
+pub extern "kernel32.dll" func InitializeConditionVariable(cv: *u64)
+pub extern "kernel32.dll" func SleepConditionVariableSRW(cv: *u64, lock: *u64, timeout_ms: u32, flags: u32) -> u32
+pub extern "kernel32.dll" func WakeConditionVariable(cv: *u64)
+pub extern "kernel32.dll" func WakeAllConditionVariable(cv: *u64)
+pub extern "kernel32.dll" func CreateThread(security_attributes: *u8, stack_size: u64, start_address: fn(*u8) -> u32, parameter: *u8, creation_flags: u32, out_thread_id: *u32) -> *u8
+pub extern "kernel32.dll" func GetExitCodeThread(thread_handle: *u8, out_exit_code: *u32) -> u32
+pub extern "kernel32.dll" func GetCurrentThreadId() -> u32
+pub extern "kernel32.dll" func GetSystemInfo(out_system_info: *u8)
 
 pub const STD_INPUT_HANDLE: i64          = -10
 pub const STD_OUTPUT_HANDLE: i64         = -11

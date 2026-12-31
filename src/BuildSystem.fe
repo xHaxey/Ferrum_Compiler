@@ -336,8 +336,25 @@ pub object BuildSystem:
             *out_rhs = rhs
             return
 
+        func appendUniquePath(self, proj: *ProjectManifest, tail_ptr: **ProjectPath, dir_path: *u8):
+            var cur = proj.paths
+            while cur != null:
+                if str::equalsIgnoreCase(cur.dir, dir_path):
+                    return
+                cur = cur.next
+            val pp = self.allocator.allocate(sizeof(ProjectPath)) cast *ProjectPath
+            pp.dir  = dir_path
+            pp.next = null
+            if proj.paths == null:
+                proj.paths = pp
+            else:
+                (*tail_ptr).next = pp
+            *tail_ptr = pp
+
         func loadManifest(self, path: *u8) -> *ProjectManifest ! diag::CompilerError:
-            val content = fs::readFileWith(self.allocator, path)? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, "ferrum: cannot find 'ferrum.proj' in current directory (run 'ferrum init' to create one)")
+            val content = fs::readFileWith(self.allocator, path)? escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::BUILD_SYSTEM, str::concat("ferrum: cannot find manifest: ", path))
+            val base_dir = fs::pathDirectoryName(path)
+            val is_root  = str::equals(base_dir, ".")
             val src  = content.data
             val flen = content.length
 
@@ -405,21 +422,32 @@ pub object BuildSystem:
                     li += 1
                     continue
 
+                if str::equals(txt, "deps:"):
+                    li += 1
+                    while li < lcnt && lines[li].indent > 0:
+                        var dep_rel = lines[li].text
+                        if dep_rel[0] == '"':
+                            var p = 0
+                            dep_rel = self.parseQuoted(dep_rel, &p, lines[li].line_no)? escape
+                        val dep_dir = is_root ? dep_rel : fs::pathJoin(base_dir, dep_rel)
+                        val dep_manifest = fs::pathJoin(dep_dir, "ferrum.proj")
+                        val dep_proj = self.loadManifest(dep_manifest)? escape
+                        var dp = dep_proj.paths
+                        while dp != null:
+                            self.appendUniquePath(proj, &path_tail, dp.dir)
+                            dp = dp.next
+                        li += 1
+                    continue
+
                 if str::equals(txt, "paths:"):
                     li += 1
                     while li < lcnt && lines[li].indent > 0:
-                        val pp = self.allocator.allocate(sizeof(ProjectPath)) cast *ProjectPath
                         var pt = lines[li].text
                         if pt[0] == '"':
                             var p = 0
                             pt = self.parseQuoted(pt, &p, lines[li].line_no)? escape
-                        pp.dir  = pt
-                        pp.next = null
-                        if proj.paths == null:
-                            proj.paths = pp
-                        else:
-                            path_tail.next = pp
-                        path_tail = pp
+                        val resolved_dir = is_root ? pt : fs::pathJoin(base_dir, pt)
+                        self.appendUniquePath(proj, &path_tail, resolved_dir)
                         li += 1
                     continue
 

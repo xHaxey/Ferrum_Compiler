@@ -104,6 +104,10 @@ pub object RegisterAllocator:
                             RegisterAllocator::touchUse(arg_vreg, index, interval_start, interval_end, first_use)
                         call_positions[call_count] = index
                         call_count += 1
+                    elif op == ir::IrOp::ATOMIC_CAS:
+                        for arg_idx in 0..inst.arg_count:
+                            val arg_vreg = program.call_args[inst.arg_start + arg_idx]
+                            RegisterAllocator::touchUse(arg_vreg, index, interval_start, interval_end, first_use)
                     if inst.dst >= 0:
                         RegisterAllocator::touchDef(inst.dst, index, interval_start, interval_end, first_def)
 

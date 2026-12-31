@@ -395,6 +395,40 @@ pub object X64Assembler:
             val done_off = self.buffer.length()
             self.buffer.patchByte(jmp_patch, (done_off - (jmp_patch + 1)) cast u8)
 
+        func emitMfence(var self):
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0xAE); self.buffer.writeByte(0xF0)
+
+        // XCHG [base], reg has an implicit LOCK prefix on x86-64 (clobbers reg with old value).
+        func emitXchgMemReg(var self, base: i64, reg: i64, width: i64):
+            if width == 4:
+                if reg >= 8 || base >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, reg >> 3, 0, base >> 3))
+            else:
+                self.buffer.writeByte(X64Assembler::rexByte(1, reg >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x87)
+            self.emitMemBase(reg, base)
+
+        func emitLockXaddMemReg(var self, base: i64, reg: i64, width: i64):
+            self.buffer.writeByte(0xF0)
+            if width == 4:
+                if reg >= 8 || base >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, reg >> 3, 0, base >> 3))
+            else:
+                self.buffer.writeByte(X64Assembler::rexByte(1, reg >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0xC1)
+            self.emitMemBase(reg, base)
+
+        // LOCK CMPXCHG [base], reg compares [base] with RAX/EAX; sets ZF=1 on swap.
+        func emitLockCmpxchgMemReg(var self, base: i64, reg: i64, width: i64):
+            self.buffer.writeByte(0xF0)
+            if width == 4:
+                if reg >= 8 || base >= 8:
+                    self.buffer.writeByte(X64Assembler::rexByte(0, reg >> 3, 0, base >> 3))
+            else:
+                self.buffer.writeByte(X64Assembler::rexByte(1, reg >> 3, 0, base >> 3))
+            self.buffer.writeByte(0x0F); self.buffer.writeByte(0xB1)
+            self.emitMemBase(reg, base)
+
         func emitIdivRaxRcx(var self):
             self.buffer.writeByte(0x48); self.buffer.writeByte(0x99)
             self.buffer.writeByte(0x48); self.buffer.writeByte(0xF7); self.buffer.writeByte(0xF9)

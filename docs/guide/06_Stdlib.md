@@ -102,3 +102,14 @@ Wszystkie kolekcje przyjmują jawny `alloc::IAllocator` i udostępniają widok `
 - **`std::map` (`std/Map.fe`):**
   - `HashMap<K, V>` (open addressing + FNV-1a dla kluczy wartościowych i struktur: `create`, `destroy`, `clear`, `insert`, `get`, `getPtr`, `contains`, `remove`, `len`, `capacity`, `isEmpty`).
   - `StringMap<V>` (mapa po zawartości kluczy tekstowych `[]u8` / `*u8` z własnością kopii kluczy: `create`, `destroy`, `clear`, `insert`, `insertSlice`, `get`, `getSlice`, `getPtr`, `getPtrSlice`, `contains`, `containsSlice`, `remove`, `removeSlice`, `len`, `capacity`, `isEmpty`).
+
+---
+
+## 8. Wielowątkowość, synchronizacja i diagnostyka runtime (`std::sync`, `std::thread`)
+
+- **`std::sync` (`std/Sync.fe`):**
+  - `Mutex` na WinAPI `SRWLOCK` (`create`, `lock`, `unlock`, `tryLock`).
+  - `CondVar` na WinAPI `CONDITION_VARIABLE` (`create`, `wait`, `waitTimeout`, `notifyOne`, `notifyAll`).
+  - `AtomicI64` i `AtomicU32` oparte o sprzętowe instrukcje x86-64 (`mfence`, `xchg`, `lock xadd`, `lock cmpxchg`): `create`, `load`, `store`, `fetchAdd`, `fetchSub`, `compareExchange`.
+- **`std::thread` (`std/Thread.fe`):** `Thread::spawn(entry: fn(*u8) -> u32, arg: *u8) -> Thread ! ThreadError`, `join`, `detach`, `id`, `currentThreadId`, `hardwareConcurrency`.
+- **Dyrektywy diagnostyczne:** `@file` (`*u8`), `@line` (`i64`), `@func` (`*u8`), `@assert(cond[, "msg"])`.

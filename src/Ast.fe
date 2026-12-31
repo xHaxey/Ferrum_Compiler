@@ -100,6 +100,9 @@ pub enum ExprKind:
     SIZEOF
     EMBED_BYTES
     EMBED_SIZE
+    CURRENT_FUNC
+    ASSERT
+    ATOMIC
     BLOCK
     IF
     STRUCT_LIT
@@ -168,6 +171,8 @@ pub struct Expr:
     kind: ExprKind
     file_path: *u8
     line: i64
+    col: i64
+    span_len: i64
     ty: *Type
     op: lex::TokenKind
     int_val: i64
@@ -208,6 +213,8 @@ pub struct Stmt:
     kind: StmtKind
     file_path: *u8
     line: i64
+    col: i64
+    span_len: i64
     name: *u8
     is_mut: bool
     is_inclusive: bool
@@ -1032,6 +1039,8 @@ pub object AstContext:
             if src == null:
                 return null
             val c = self.newExpr(src.kind, src.file_path, src.line)
+            c.col            = src.col
+            c.span_len       = src.span_len
             c.op             = src.op
             c.int_val        = src.int_val
             c.mod_alias      = src.mod_alias
@@ -1062,6 +1071,8 @@ pub object AstContext:
             var cur = head
             while cur != null:
                 val c = self.newStmt(cur.kind, cur.file_path, cur.line)
+                c.col          = cur.col
+                c.span_len     = cur.span_len
                 c.name         = cur.name
                 c.is_mut       = cur.is_mut
                 c.is_inclusive = cur.is_inclusive

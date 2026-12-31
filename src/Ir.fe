@@ -73,6 +73,10 @@ pub enum IrOp:
     F64_TO_I64
     F32_TO_U64
     F64_TO_U64
+    ATOMIC_LOAD
+    ATOMIC_STORE
+    ATOMIC_XADD
+    ATOMIC_CAS
     LABEL
     JMP
     BRZ
@@ -464,6 +468,32 @@ pub object IrProgram:
             inst.arg_start = start
             inst.arg_count = arg_count
 
+        func emitAtomicLoad(var self, ptr_vreg: i64, width: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ATOMIC_LOAD, dst, ptr_vreg, -1, 0, width)
+            return dst
+
+        func emitAtomicStore(var self, ptr_vreg: i64, val_vreg: i64, width: i64):
+            self.emitRaw(IrOp::ATOMIC_STORE, -1, ptr_vreg, val_vreg, 0, width)
+
+        func emitAtomicXadd(var self, ptr_vreg: i64, delta_vreg: i64, width: i64) -> i64:
+            val dst = self.newVReg()
+            self.emitRaw(IrOp::ATOMIC_XADD, dst, ptr_vreg, delta_vreg, 0, width)
+            return dst
+
+        func emitAtomicCas(var self, ptr_vreg: i64, expected_vreg: i64, desired_vreg: i64, width: i64) -> i64:
+            if self.call_arg_count + 1 > IR_MAX_CALL_ARGS:
+                self.diagnostics.reportGlobalError(diag::ErrorPhase::IR_LOWER, "IR call argument pool exceeded")
+                return 0
+            val start = self.call_arg_count
+            self.call_args[start] = desired_vreg
+            self.call_arg_count = start + 1
+            val dst = self.newVReg()
+            val inst = self.emitRaw(IrOp::ATOMIC_CAS, dst, ptr_vreg, expected_vreg, 0, width)
+            inst.arg_start = start
+            inst.arg_count = 1
+            return dst
+
     private:
         diagnostics: *diag::DiagnosticBag
 
@@ -675,7 +705,7 @@ pub object IrOptimizer:
                             use_count[inst.src1] += 1
                         if inst.src2 >= 0:
                             use_count[inst.src2] += 1
-                        if inst.op == IrOp::CALL_FN || inst.op == IrOp::CALL_EXT || inst.op == IrOp::CALL_IND:
+                        if inst.op == IrOp::CALL_FN || inst.op == IrOp::CALL_EXT || inst.op == IrOp::CALL_IND || inst.op == IrOp::ATOMIC_CAS:
                             for arg_idx in 0..inst.arg_count:
                                 val arg_vreg = program.call_args[inst.arg_start + arg_idx]
                                 if arg_vreg >= 0:

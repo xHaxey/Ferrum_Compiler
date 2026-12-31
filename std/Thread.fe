@@ -1,0 +1,47 @@
+module std::thread
+
+import std::win
+
+pub enum ThreadError:
+    SPAWN_FAILED
+
+pub func currentThreadId() -> u32 = win::GetCurrentThreadId()
+
+pub func hardwareConcurrency() -> i64:
+    var sys_info: [u8; 64]
+    win::GetSystemInfo(sys_info cast *u8)
+    val count = (*((&sys_info[32]) cast *u32)) cast i64
+    return count > 0 ? count : 1
+
+pub object Thread:
+    public:
+        func spawn(entry: fn(*u8) -> u32, arg: *u8) -> Thread ! ThreadError:
+            var tid: u32 = 0
+            val handle = win::CreateThread(null, 0, entry, arg, 0, &tid)
+            if handle == null:
+                escape ThreadError::SPAWN_FAILED
+            return Thread {
+                handle: handle,
+                thread_id: tid
+            }
+
+        func id(self) -> u32 = self.thread_id
+
+        func join(var self) -> u32:
+            if self.handle == null:
+                return 0
+            win::WaitForSingleObject(self.handle, win::INFINITE)
+            var exit_code: u32 = 0
+            win::GetExitCodeThread(self.handle, &exit_code)
+            win::CloseHandle(self.handle)
+            self.handle = null
+            return exit_code
+
+        func detach(var self):
+            if self.handle != null:
+                win::CloseHandle(self.handle)
+                self.handle = null
+
+    private:
+        handle: *u8
+        thread_id: u32

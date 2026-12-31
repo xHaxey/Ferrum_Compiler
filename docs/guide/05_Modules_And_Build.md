@@ -44,6 +44,9 @@ Ferrum nie wymaga Visual Studio, MSBuild, CMake ani skryptów PowerShell. Cały 
 ```text
 project "ferrum"
 
+deps:
+    "../other_package"     // opcjonalne lokalne zależności (ładuje ich paths: tranzytywnie)
+
 paths:
     src
     std

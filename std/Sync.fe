@@ -1,0 +1,84 @@
+module std::sync
+
+import std::win
+
+pub object Mutex:
+    public:
+        func create() -> Mutex:
+            var m = Mutex { srw_lock: 0 }
+            win::InitializeSRWLock(&m.srw_lock)
+            return m
+
+        func lock(var self):
+            win::AcquireSRWLockExclusive(&self.srw_lock)
+
+        func unlock(var self):
+            win::ReleaseSRWLockExclusive(&self.srw_lock)
+
+        func tryLock(var self) -> bool:
+            return win::TryAcquireSRWLockExclusive(&self.srw_lock) != 0
+
+        func rawLockPtr(var self) -> *u64 = &self.srw_lock
+
+    private:
+        srw_lock: u64
+
+pub object CondVar:
+    public:
+        func create() -> CondVar:
+            var cv = CondVar { cond_var: 0 }
+            win::InitializeConditionVariable(&cv.cond_var)
+            return cv
+
+        func wait(var self, mutex: *Mutex):
+            win::SleepConditionVariableSRW(&self.cond_var, mutex.rawLockPtr(), win::INFINITE, 0)
+
+        func waitTimeout(var self, mutex: *Mutex, timeout_ms: u32) -> bool:
+            return win::SleepConditionVariableSRW(&self.cond_var, mutex.rawLockPtr(), timeout_ms, 0) != 0
+
+        func notifyOne(var self):
+            win::WakeConditionVariable(&self.cond_var)
+
+        func notifyAll(var self):
+            win::WakeAllConditionVariable(&self.cond_var)
+
+    private:
+        cond_var: u64
+
+pub object AtomicI64:
+    public:
+        func create(initial: i64) -> AtomicI64:
+            return AtomicI64 { value: initial }
+
+        func load(self) -> i64 = @atomicLoad(&self.value)
+
+        func store(var self, new_value: i64):
+            @atomicStore(&self.value, new_value)
+
+        func fetchAdd(var self, delta: i64) -> i64 = @atomicFetchAdd(&self.value, delta)
+        func fetchSub(var self, delta: i64) -> i64 = @atomicFetchAdd(&self.value, -delta)
+
+        func compareExchange(var self, expected: i64, desired: i64) -> bool =
+            @atomicCompareExchange(&self.value, expected, desired)
+
+    private:
+        value: i64
+
+pub object AtomicU32:
+    public:
+        func create(initial: u32) -> AtomicU32:
+            return AtomicU32 { value: initial }
+
+        func load(self) -> u32 = @atomicLoad(&self.value)
+
+        func store(var self, new_value: u32):
+            @atomicStore(&self.value, new_value)
+
+        func fetchAdd(var self, delta: u32) -> u32 = @atomicFetchAdd(&self.value, delta)
+        func fetchSub(var self, delta: u32) -> u32 = @atomicFetchAdd(&self.value, (0 cast u32) - delta)
+
+        func compareExchange(var self, expected: u32, desired: u32) -> bool =
+            @atomicCompareExchange(&self.value, expected, desired)
+
+    private:
+        value: u32

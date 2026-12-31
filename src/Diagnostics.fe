@@ -1,7 +1,9 @@
 module compiler::diagnostics
 
 import std::alloc
+import std::fs
 import std::io
+import std::str
 
 const MAX_DIAGNOSTICS: i64 = 128
 
@@ -20,6 +22,8 @@ pub struct Diagnostic:
     phase: ErrorPhase
     file_path: *u8
     line: i64
+    column: i64
+    span_len: i64
     message: *u8
 
 pub object CompilerError:
@@ -66,12 +70,16 @@ pub object DiagnosticBag:
         func create(allocator: alloc::IAllocator) -> DiagnosticBag:
             val storage = allocator.allocate(MAX_DIAGNOSTICS * sizeof(Diagnostic)) cast *Diagnostic
             return DiagnosticBag {
+                allocator: allocator,
                 entries: storage,
                 entry_count: 0,
                 entry_capacity: storage != null ? MAX_DIAGNOSTICS : 0
             }
 
         func reportError(var self, phase: ErrorPhase, file_path: *u8, line: i64, message: *u8):
+            self.reportErrorAt(phase, file_path, line, 0, 1, message)
+
+        func reportErrorAt(var self, phase: ErrorPhase, file_path: *u8, line: i64, column: i64, span_len: i64, message: *u8):
             if self.entry_count >= self.entry_capacity:
                 return
             val entry = &self.entries[self.entry_count]
@@ -79,10 +87,12 @@ pub object DiagnosticBag:
             entry.phase     = phase
             entry.file_path = file_path
             entry.line      = line
+            entry.column    = column
+            entry.span_len  = span_len > 0 ? span_len : 1
             entry.message   = message
 
         func reportGlobalError(var self, phase: ErrorPhase, message: *u8):
-            self.reportError(phase, null, 0, message)
+            self.reportErrorAt(phase, null, 0, 0, 0, message)
 
         func hasErrors(self) -> bool = self.entry_count > 0
         func errorCount(self) -> i64 = self.entry_count
@@ -94,12 +104,92 @@ pub object DiagnosticBag:
                     io::printError(entry.file_path)
                     io::printError(":")
                     io::printErrorU64(entry.line cast u64)
+                    if entry.column > 0:
+                        io::printError(":")
+                        io::printErrorU64(entry.column cast u64)
                     io::printError(": error: ")
                     io::printErrorLine(entry.message)
+                    self.printSourceCaret(entry.file_path, entry.line, entry.column, entry.span_len)
                 else:
                     io::printErrorLine(entry.message)
 
     private:
+        allocator: alloc::IAllocator
         entries: *Diagnostic
         entry_count: i64
         entry_capacity: i64
+
+        func printSourceCaret(self, file_path: *u8, target_line: i64, column: i64, span_len: i64):
+            if target_line <= 0:
+                return
+            val content = fs::readFileWith(self.allocator, file_path) catch _ => fs::FileContent { data: null, length: 0 }
+            if content.data == null || content.length <= 0:
+                return
+            val data = content.data
+            var cur_line: i64 = 1
+            var line_start: i64 = 0
+            var pos: i64 = 0
+            while pos < content.length && cur_line < target_line:
+                if data[pos] == '\n':
+                    cur_line += 1
+                    line_start = pos + 1
+                pos += 1
+            if cur_line != target_line || line_start >= content.length:
+                return
+            var line_end = line_start
+            while line_end < content.length && data[line_end] != '\n' && data[line_end] != '\r':
+                line_end += 1
+            val line_len = line_end - line_start
+            if line_len <= 0:
+                return
+
+            // Compute gutter width for line number
+            var digits: i64 = 1
+            var n = target_line
+            while n >= 10:
+                n /= 10
+                digits += 1
+            val gutter = digits < 4 ? 4 : digits
+
+            // Print source line: "  12 |     val x = ..."
+            for sp in 0..(gutter - digits):
+                io::printError(" ")
+            io::printErrorU64(target_line cast u64)
+            io::printError(" | ")
+            io::printErrorBytes(&data[line_start], line_len)
+            io::printError("\n")
+
+            // Print caret line: "     |     ^~~~"
+            for sp2 in 0..gutter:
+                io::printError(" ")
+            io::printError(" | ")
+
+            var caret_col = column - 1
+            var caret_len = span_len > 0 ? span_len : 1
+            if caret_col < 0:
+                // Fallback when no column was supplied: point at first non-whitespace token on the line
+                caret_col = 0
+                while caret_col < line_len && (data[line_start + caret_col] == ' ' || data[line_start + caret_col] == '\t'):
+                    caret_col += 1
+                var end_tok = line_len
+                while end_tok > caret_col && (data[line_start + end_tok - 1] == ' ' || data[line_start + end_tok - 1] == '\t'):
+                    end_tok -= 1
+                caret_len = end_tok - caret_col
+                if caret_len <= 0:
+                    caret_len = 1
+            if caret_col > line_len:
+                caret_col = line_len
+
+            for ci in 0..caret_col:
+                val ch = data[line_start + ci]
+                if ch == '\t':
+                    io::printError("\t")
+                else:
+                    io::printError(" ")
+            io::printError("^")
+            var rem = caret_len - 1
+            if rem > line_len - caret_col:
+                rem = line_len - caret_col
+            for ti in 0..rem:
+                io::printError("~")
+            io::printError("\n")

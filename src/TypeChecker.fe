@@ -326,6 +326,9 @@ pub object TypeChecker:
         func reportError(var self, file_path: *u8, line: i64, message: *u8):
             self.diagnostics.reportError(diag::ErrorPhase::TYPE_CHECKER, file_path, line, message)
 
+        func reportErrorAt(var self, file_path: *u8, line: i64, col: i64, span_len: i64, message: *u8):
+            self.diagnostics.reportErrorAt(diag::ErrorPhase::TYPE_CHECKER, file_path, line, col, span_len, message)
+
         func scopePush(var self):
             self.scope_marks[self.scope_depth] = self.scope_count
             self.scope_depth += 1
@@ -1597,7 +1600,7 @@ pub object TypeChecker:
                     return
                 val vs = lhs.sym_ptr cast *ast::VarSym
                 if !vs.is_mut:
-                    self.reportError(lhs.file_path, lhs.line, "cannot assign to immutable variable (declare with 'var')")
+                    self.reportErrorAt(lhs.file_path, lhs.line, lhs.col, lhs.span_len, "cannot assign to immutable variable (declare with 'var')")
                 return
             if (k == ast::ExprKind::UNARY && lhs.op == lex::TokenKind::STAR) || k == ast::ExprKind::INDEX:
                 return
@@ -1716,7 +1719,7 @@ pub object TypeChecker:
         // === Expression type checking ===
 
         func failExpr(var self, ex: *ast::Expr, message: *u8) -> *ast::Type:
-            self.reportError(ex.file_path, ex.line, message)
+            self.reportErrorAt(ex.file_path, ex.line, ex.col, ex.span_len, message)
             ex.ty = self.ast_ctx.error_type
             return self.ast_ctx.error_type
 
@@ -1752,6 +1755,56 @@ pub object TypeChecker:
                 ex.int_val = content.length
                 ex.ty      = self.ast_ctx.int_lit_type
                 return self.ast_ctx.int_lit_type
+
+            if k == ast::ExprKind::CURRENT_FUNC:
+                val fname = self.current_fn != null ? self.current_fn.name : "<global>"
+                ex.str_ptr = fname
+                ex.str_len = str::length(fname)
+                ex.ty      = self.ast_ctx.cstr_type
+                return self.ast_ctx.cstr_type
+
+            if k == ast::ExprKind::ASSERT:
+                val ct = self.checkExpr(ex.lhs)
+                if ct.kind != ast::TypeKind::BOOL && ct.kind != ast::TypeKind::ERROR:
+                    self.reportErrorAt(ex.lhs.file_path, ex.lhs.line, ex.lhs.col, ex.lhs.span_len, "@assert condition must have type bool")
+                if ex.rhs != null:
+                    val mt = self.checkExpr(ex.rhs)
+                    if mt.kind != ast::TypeKind::ERROR && !ast::typesEqual(mt, self.ast_ctx.cstr_type):
+                        self.reportErrorAt(ex.rhs.file_path, ex.rhs.line, ex.rhs.col, ex.rhs.span_len, "@assert message must be a string (*u8)")
+                ex.str_ptr = self.current_fn != null ? self.current_fn.name : "<global>"
+                ex.ty      = self.ast_ctx.void_type
+                return self.ast_ctx.void_type
+
+            if k == ast::ExprKind::ATOMIC:
+                val pt = self.checkExpr(ex.lhs)
+                if pt.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if pt.kind != ast::TypeKind::PTR:
+                    return self.failExpr(ex, "atomic intrinsic requires pointer (*i32, *u32, *i64, or *u64)")
+                val elem = pt.elem
+                val ok_elem = (elem.kind == ast::TypeKind::I32 || elem.kind == ast::TypeKind::U32 ||
+                               elem.kind == ast::TypeKind::I64 || elem.kind == ast::TypeKind::U64)
+                if !ok_elem:
+                    return self.failExpr(ex, "atomic intrinsic element type must be i32, u32, i64, or u64")
+                val akind = ex.int_val
+                if akind == 0:
+                    ex.ty = elem
+                    return elem
+                val vt = self.checkExpr(ex.rhs)
+                if !self.canCoerce(elem, vt):
+                    self.reportErrorAt(ex.rhs.file_path, ex.rhs.line, ex.rhs.col, ex.rhs.span_len, "atomic operand type mismatch")
+                if akind == 1:
+                    ex.ty = self.ast_ctx.void_type
+                    return self.ast_ctx.void_type
+                if akind == 2:
+                    ex.ty = elem
+                    return elem
+                val dt = self.checkExpr(ex.extra)
+                if !self.canCoerce(elem, dt):
+                    self.reportErrorAt(ex.extra.file_path, ex.extra.line, ex.extra.col, ex.extra.span_len, "atomic desired value type mismatch")
+                ex.ty = self.ast_ctx.bool_type
+                return self.ast_ctx.bool_type
 
             if k == ast::ExprKind::ENUM_VAL:
                 if ex.mod_alias == null && TypeChecker::findImportedMod(self.current_mod, ex.str_ptr) != null:
@@ -2479,7 +2532,7 @@ pub object TypeChecker:
             if k == ast::ExprKind::IF:
                 val ct = self.checkExpr(ex.lhs)
                 if ct.kind != ast::TypeKind::BOOL && ct.kind != ast::TypeKind::ERROR:
-                    self.reportError(fl, ln, "if condition must have type bool")
+                    self.reportErrorAt(ex.lhs.file_path, ex.lhs.line, ex.lhs.col, ex.lhs.span_len, "if condition must have type bool")
                 val tt = self.checkExpr(ex.rhs)
                 if ex.extra == null:
                     if tt.kind == ast::TypeKind::RESULT && !ast::exprAlwaysExits(ex.rhs):
@@ -2814,7 +2867,7 @@ pub object TypeChecker:
             if k == ast::StmtKind::ESCAPE:
                 val ret_ty = self.current_fn.ret_ty
                 if ret_ty.kind != ast::TypeKind::RESULT:
-                    self.reportError(fl, ln, "'escape' can only be used in a function returning an error type 'T ! E'")
+                    self.reportErrorAt(fl, ln, st.col, st.span_len, "'escape' can only be used in a function returning an error type 'T ! E'")
                     return
                 val et = self.checkExpr(st.expr)
                 if !self.canCoerce(ret_ty.err_ty, et):

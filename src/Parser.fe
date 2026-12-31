@@ -52,7 +52,7 @@ pub object Parser:
 
         func makeError(var self, message: *u8) -> diag::CompilerError:
             val tok = self.currentToken()
-            self.diagnostics.reportError(diag::ErrorPhase::PARSER, tok.file_path, tok.line, message)
+            self.diagnostics.reportErrorAt(diag::ErrorPhase::PARSER, tok.file_path, tok.line, tok.col, tok.span_len, message)
             return diag::CompilerError::create(diag::ErrorPhase::PARSER, tok.file_path, tok.line, message)
 
         func expect(var self, kind: lex::TokenKind, message: *u8) -> *lex::Token ! diag::CompilerError:
@@ -499,20 +499,106 @@ pub object Parser:
                 return esz
             if kind == lex::TokenKind::AT:
                 self.advance()
+                if self.currentKind() == lex::TokenKind::FUNC:
+                    self.advance()
+                    val efn = self.ast_ctx.newExpr(ast::ExprKind::CURRENT_FUNC, fl, ln)
+                    efn.col      = tok.col
+                    efn.span_len = 5
+                    return efn
                 val dir_t = self.expect(lex::TokenKind::IDENT, "expected directive name after '@'")? escape
                 val dir_name = lex::tokenText(dir_t)
+                if str::equals(dir_name, "file"):
+                    val ef = self.ast_ctx.newExpr(ast::ExprKind::STR, fl, ln)
+                    ef.col      = tok.col
+                    ef.span_len = 5
+                    ef.str_ptr  = fl != null ? fl : "<unknown>"
+                    ef.str_len  = str::length(ef.str_ptr)
+                    return ef
+                if str::equals(dir_name, "line"):
+                    val el = self.ast_ctx.newExpr(ast::ExprKind::INT, fl, ln)
+                    el.col      = tok.col
+                    el.span_len = 5
+                    el.int_val  = ln
+                    return el
                 self.expect(lex::TokenKind::LPAREN, "expected '(' after compile-time directive")? escape
-                val path_t = self.expect(lex::TokenKind::STRING, "expected file path string literal in directive")? escape
-                self.expect(lex::TokenKind::RPAREN, "expected ')' after directive argument")? escape
                 if str::equals(dir_name, "embedBytes"):
+                    val path_t = self.expect(lex::TokenKind::STRING, "expected file path string literal in @embedBytes")? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @embedBytes")? escape
                     val eb = self.ast_ctx.newExpr(ast::ExprKind::EMBED_BYTES, fl, ln)
-                    eb.str_ptr = lex::tokenText(path_t)
+                    eb.col      = tok.col
+                    eb.span_len = 11
+                    eb.str_ptr  = lex::tokenText(path_t)
                     return eb
                 if str::equals(dir_name, "embedSize"):
+                    val path_t = self.expect(lex::TokenKind::STRING, "expected file path string literal in @embedSize")? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @embedSize")? escape
                     val es = self.ast_ctx.newExpr(ast::ExprKind::EMBED_SIZE, fl, ln)
-                    es.str_ptr = lex::tokenText(path_t)
+                    es.col      = tok.col
+                    es.span_len = 10
+                    es.str_ptr  = lex::tokenText(path_t)
                     return es
-                escape self.makeError("unknown compile-time directive (expected @embedBytes or @embedSize)")
+                if str::equals(dir_name, "assert"):
+                    val cond_ex = self.parseExpr()? escape
+                    var msg_ex: *ast::Expr = null
+                    if self.currentKind() == lex::TokenKind::COMMA:
+                        self.advance()
+                        msg_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @assert")? escape
+                    val ea = self.ast_ctx.newExpr(ast::ExprKind::ASSERT, fl, ln)
+                    ea.col      = tok.col
+                    ea.span_len = 7
+                    ea.lhs      = cond_ex
+                    ea.rhs      = msg_ex
+                    return ea
+                if str::equals(dir_name, "atomicLoad"):
+                    val ptr_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @atomicLoad")? escape
+                    val ex = self.ast_ctx.newExpr(ast::ExprKind::ATOMIC, fl, ln)
+                    ex.col      = tok.col
+                    ex.span_len = 11
+                    ex.int_val  = 0
+                    ex.lhs      = ptr_ex
+                    return ex
+                if str::equals(dir_name, "atomicStore"):
+                    val ptr_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::COMMA, "expected ',' in @atomicStore")? escape
+                    val val_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @atomicStore")? escape
+                    val ex = self.ast_ctx.newExpr(ast::ExprKind::ATOMIC, fl, ln)
+                    ex.col      = tok.col
+                    ex.span_len = 12
+                    ex.int_val  = 1
+                    ex.lhs      = ptr_ex
+                    ex.rhs      = val_ex
+                    return ex
+                if str::equals(dir_name, "atomicFetchAdd"):
+                    val ptr_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::COMMA, "expected ',' in @atomicFetchAdd")? escape
+                    val delta_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @atomicFetchAdd")? escape
+                    val ex = self.ast_ctx.newExpr(ast::ExprKind::ATOMIC, fl, ln)
+                    ex.col      = tok.col
+                    ex.span_len = 15
+                    ex.int_val  = 2
+                    ex.lhs      = ptr_ex
+                    ex.rhs      = delta_ex
+                    return ex
+                if str::equals(dir_name, "atomicCompareExchange"):
+                    val ptr_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::COMMA, "expected ',' in @atomicCompareExchange")? escape
+                    val exp_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::COMMA, "expected ',' in @atomicCompareExchange")? escape
+                    val des_ex = self.parseExpr()? escape
+                    self.expect(lex::TokenKind::RPAREN, "expected ')' after @atomicCompareExchange")? escape
+                    val ex = self.ast_ctx.newExpr(ast::ExprKind::ATOMIC, fl, ln)
+                    ex.col      = tok.col
+                    ex.span_len = 22
+                    ex.int_val  = 3
+                    ex.lhs      = ptr_ex
+                    ex.rhs      = exp_ex
+                    ex.extra    = des_ex
+                    return ex
+                escape self.makeError("unknown compile-time directive")
             if kind == lex::TokenKind::IF:
                 return self.parseIfExpr()? escape
             if kind == lex::TokenKind::MATCH:
@@ -605,7 +691,9 @@ pub object Parser:
                     return self.parseStructLiteralBody(null, name, fl, ln)? escape
 
                 val eid = self.ast_ctx.newExpr(ast::ExprKind::IDENT, fl, ln)
-                eid.str_ptr = name
+                eid.col      = tok.col
+                eid.span_len = tok.span_len
+                eid.str_ptr  = name
                 return eid
 
             escape self.makeError("unexpected token in expression")
@@ -781,9 +869,11 @@ pub object Parser:
                 val op_t = self.advance()
                 val rhs = self.parseExprBp(bp + 1)? escape
                 val bin = self.ast_ctx.newExpr(ast::ExprKind::BINARY, op_t.file_path, op_t.line)
-                bin.op  = kind
-                bin.lhs = lhs
-                bin.rhs = rhs
+                bin.col      = op_t.col
+                bin.span_len = op_t.span_len
+                bin.op       = kind
+                bin.lhs      = lhs
+                bin.rhs      = rhs
                 lhs = bin
 
             return lhs
@@ -1095,10 +1185,12 @@ pub object Parser:
                 if tr == null && init == null:
                     escape self.makeError("'var' binding requires a type annotation or initializer")
                 val sl = self.ast_ctx.newStmt(ast::StmtKind::LET, fl, ln)
-                sl.name   = lex::tokenText(nt)
-                sl.is_mut = is_mut
-                sl.tref   = tr
-                sl.expr   = init
+                sl.col      = nt.col
+                sl.span_len = nt.span_len
+                sl.name     = lex::tokenText(nt)
+                sl.is_mut   = is_mut
+                sl.tref     = tr
+                sl.expr     = init
                 return sl
 
             if kind == lex::TokenKind::WHILE:
@@ -1152,7 +1244,9 @@ pub object Parser:
             if kind == lex::TokenKind::ESCAPE:
                 self.advance()
                 val se = self.ast_ctx.newStmt(ast::StmtKind::ESCAPE, fl, ln)
-                se.expr = self.parseExpr()? escape
+                se.col      = tok.col
+                se.span_len = tok.span_len
+                se.expr     = self.parseExpr()? escape
                 return se
 
             val ex = self.parseExpr()? escape
@@ -1161,9 +1255,11 @@ pub object Parser:
                 val at = self.advance()
                 val rhs = self.parseExpr()? escape
                 val sa = self.ast_ctx.newStmt(ast::StmtKind::ASSIGN, at.file_path, at.line)
-                sa.op   = ak
-                sa.lhs  = ex
-                sa.expr = rhs
+                sa.col      = ex.col > 0 ? ex.col : at.col
+                sa.span_len = ex.col > 0 ? ex.span_len : at.span_len
+                sa.op       = ak
+                sa.lhs      = ex
+                sa.expr     = rhs
                 return sa
 
             val se = self.ast_ctx.newStmt(ast::StmtKind::EXPR, fl, ln)

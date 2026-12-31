@@ -216,6 +216,19 @@ pub object IrWriter:
                     buffer.writeCString("f32_to_u64 "); IrWriter::writeVReg(buffer, inst.src1)
                 ir::IrOp::F64_TO_U64 =>
                     buffer.writeCString("f64_to_u64 "); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::ATOMIC_LOAD =>
+                    buffer.writeCString("atomic_load"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' '); IrWriter::writeVReg(buffer, inst.src1)
+                ir::IrOp::ATOMIC_STORE =>
+                    buffer.writeCString("atomic_store"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::ATOMIC_XADD =>
+                    buffer.writeCString("atomic_xadd"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", "); IrWriter::writeVReg(buffer, inst.src2)
+                ir::IrOp::ATOMIC_CAS =>
+                    buffer.writeCString("atomic_cas"); buffer.writeI64Decimal(inst.aux); buffer.writeByte(' ')
+                    IrWriter::writeVReg(buffer, inst.src1); buffer.writeCString(", ")
+                    IrWriter::writeVReg(buffer, inst.src2); buffer.writeCString(", ")
+                    IrWriter::writeVReg(buffer, program.call_args[inst.arg_start])
                 ir::IrOp::JMP =>
                     buffer.writeCString("jmp L"); buffer.writeI64Decimal(inst.aux)
                 ir::IrOp::BRZ =>
@@ -728,6 +741,23 @@ pub object IrReader:
                     self.program.emitRaw(ir::IrOp::ADDR_VTABLE, dst, -1, -1, 0, self.readVTableId()? escape); return
                 if str::equals(op_name, "load1") || str::equals(op_name, "load2") || str::equals(op_name, "load4") || str::equals(op_name, "load8"):
                     self.program.emitRaw(ir::IrOp::LOAD, dst, self.readVReg()? escape, -1, 0, (op_name[4] - '0') cast i64); return
+                if str::equals(op_name, "atomic_load4") || str::equals(op_name, "atomic_load8"):
+                    self.program.emitRaw(ir::IrOp::ATOMIC_LOAD, dst, self.readVReg()? escape, -1, 0, (op_name[11] - '0') cast i64); return
+                if str::equals(op_name, "atomic_xadd4") || str::equals(op_name, "atomic_xadd8"):
+                    val s1 = self.readVReg()? escape; self.expectChar(',')? escape
+                    val s2 = self.readVReg()? escape
+                    self.program.emitRaw(ir::IrOp::ATOMIC_XADD, dst, s1, s2, 0, (op_name[11] - '0') cast i64); return
+                if str::equals(op_name, "atomic_cas4") || str::equals(op_name, "atomic_cas8"):
+                    val s1 = self.readVReg()? escape; self.expectChar(',')? escape
+                    val s2 = self.readVReg()? escape; self.expectChar(',')? escape
+                    val s3 = self.readVReg()? escape
+                    val start = self.program.call_arg_count
+                    self.program.call_args[start] = s3
+                    self.program.call_arg_count = start + 1
+                    val ci = self.program.emitRaw(ir::IrOp::ATOMIC_CAS, dst, s1, s2, 0, (op_name[10] - '0') cast i64)
+                    ci.arg_start = start
+                    ci.arg_count = 1
+                    return
                 if str::equals(op_name, "loads1") || str::equals(op_name, "loads2") || str::equals(op_name, "loads4"):
                     self.program.emitRaw(ir::IrOp::LOADS, dst, self.readVReg()? escape, -1, 0, (op_name[5] - '0') cast i64); return
                 if str::equals(op_name, "trunc1") || str::equals(op_name, "trunc2") || str::equals(op_name, "trunc4"):
@@ -891,6 +921,12 @@ pub object IrReader:
                 self.expectChar(',')? escape
                 val val_vreg = self.readVReg()? escape
                 self.program.emitStore(ptr_vreg, val_vreg, width); return
+            if str::equals(first, "atomic_store4") || str::equals(first, "atomic_store8"):
+                val width = (first[12] - '0') cast i64
+                val ptr_vreg = self.readVReg()? escape
+                self.expectChar(',')? escape
+                val val_vreg = self.readVReg()? escape
+                self.program.emitAtomicStore(ptr_vreg, val_vreg, width); return
             if str::equals(first, "copy"):
                 val dst_ptr = self.readVReg()? escape; self.expectChar(',')? escape
                 val src_ptr = self.readVReg()? escape; self.expectChar(',')? escape

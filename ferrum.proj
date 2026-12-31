@@ -121,6 +121,15 @@ tests:
         exit: 42
         ir_roundtrip: true
 
+    test "22_threads_sync_assert":
+        src: "tests/22_threads_sync_assert.fe"
+        exit: 42
+        ir_roundtrip: true
+
+    test "23_assert_fail":
+        src: "tests/23_assert_fail.fe"
+        exit: 101
+
     test "err_immutable":
         src: "tests/err_immutable.fe"
         expect_error: "immutable"
