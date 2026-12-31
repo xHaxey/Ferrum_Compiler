@@ -24,6 +24,7 @@ pub enum TypeKind:
     INTERFACE
     ENUM
     ARRAY
+    SLICE
     RESULT
     INT_LIT
     FLOAT_LIT
@@ -53,8 +54,13 @@ pub enum TypeRefKind:
     NAMED
     PTR
     ARRAY
+    SLICE
     FN_PTR
     RESULT
+
+pub struct TypeParam:
+    name: *u8
+    next: *TypeParam
 
 pub struct TypeRef:
     kind: TypeRefKind
@@ -66,6 +72,8 @@ pub struct TypeRef:
     len_expr: *Expr
     fn_params: *TypeRef
     fn_param_count: i64
+    type_args: *TypeRef
+    type_arg_count: i64
     next: *TypeRef
     file_path: *u8
     line: i64
@@ -86,6 +94,7 @@ pub enum ExprKind:
     IFACE_CALL
     BOX_IFACE
     INDEX
+    SLICE
     FIELD
     CAST
     SIZEOF
@@ -133,6 +142,8 @@ pub struct MatchArm:
     pat_mod_alias: *u8
     pat_name: *u8
     pat_var_name: *u8
+    pat_type_args: *TypeRef
+    pat_type_arg_count: i64
     pat_is_mut: bool
     pat_val: i64
     pat_fields: *PatField
@@ -171,6 +182,8 @@ pub struct Expr:
     extra: *Expr
     stmts: *Stmt
     tref: *TypeRef
+    type_args: *TypeRef
+    type_arg_count: i64
     cmp_ty: *Type
     sym_kind: SymKind
     sym_ptr: *u8
@@ -258,6 +271,10 @@ pub struct EnumDecl:
     name: *u8
     is_pub: bool
     owner_mod: *Module
+    type_params: *TypeParam
+    type_param_count: i64
+    template_decl: *EnumDecl
+    mono_args: *TypeList
     variants: *EnumVar
     variant_count: i64
     is_adt: bool
@@ -326,6 +343,10 @@ pub struct StructDecl:
     is_packed: bool
     align_expr: *Expr
     owner_mod: *Module
+    type_params: *TypeParam
+    type_param_count: i64
+    template_decl: *StructDecl
+    mono_args: *TypeList
     base_mod_alias: *u8
     base_name: *u8
     base_decl: *StructDecl
@@ -383,6 +404,12 @@ pub struct FnDecl:
     is_pub: bool
     owner_mod: *Module
     owner_obj: *StructDecl
+    type_params: *TypeParam
+    type_param_count: i64
+    template_decl: *FnDecl
+    mono_param_names: *TypeParam
+    mono_param_types: *TypeList
+    mono_param_count: i64
     has_self: bool
     self_is_mut: bool
     is_override: bool
@@ -721,6 +748,7 @@ pub func isScalarType(ty: *Type) -> bool:
         TypeKind::STRUCT    => false
         TypeKind::INTERFACE => false
         TypeKind::ARRAY     => false
+        TypeKind::SLICE     => false
         TypeKind::RESULT    => false
         TypeKind::ENUM      =>
             val ed = ty.decl cast *EnumDecl
@@ -737,6 +765,7 @@ pub func typesEqual(left: *Type, right: *Type) -> bool:
     return match left.kind:
         TypeKind::PTR       => typesEqual(left.elem, right.elem)
         TypeKind::ARRAY     => left.count == right.count && typesEqual(left.elem, right.elem)
+        TypeKind::SLICE     => typesEqual(left.elem, right.elem)
         TypeKind::STRUCT    => left.decl == right.decl
         TypeKind::INTERFACE => left.decl == right.decl
         TypeKind::ENUM      => left.decl == right.decl
@@ -873,6 +902,292 @@ pub object AstContext:
             ty.elem  = elem
             ty.count = count
             return ty
+
+        func sliceType(var self, elem: *Type) -> *Type:
+            val ty = self.newType(TypeKind::SLICE, 16, 8)
+            ty.elem = elem
+            return ty
+
+        func cloneTypeRef(var self, src: *TypeRef) -> *TypeRef:
+            if src == null:
+                return null
+            val dst = self.newTypeRef(src.kind, src.file_path, src.line)
+            dst.ty             = src.ty
+            dst.mod_alias      = src.mod_alias
+            dst.name           = src.name
+            dst.inner          = self.cloneTypeRef(src.inner)
+            dst.err_tref       = self.cloneTypeRef(src.err_tref)
+            dst.len_expr       = self.cloneExpr(src.len_expr)
+            dst.fn_params      = self.cloneTypeRefList(src.fn_params)
+            dst.fn_param_count = src.fn_param_count
+            dst.type_args      = self.cloneTypeRefList(src.type_args)
+            dst.type_arg_count = src.type_arg_count
+            return dst
+
+        func cloneTypeRefList(var self, head: *TypeRef) -> *TypeRef:
+            var out_h: *TypeRef = null
+            var out_t: *TypeRef = null
+            var cur = head
+            while cur != null:
+                val c = self.cloneTypeRef(cur)
+                c.next = null
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneFieldInitList(var self, head: *FieldInit) -> *FieldInit:
+            var out_h: *FieldInit = null
+            var out_t: *FieldInit = null
+            var cur = head
+            while cur != null:
+                val c = self.allocator.allocate(sizeof(FieldInit)) cast *FieldInit
+                c.name      = cur.name
+                c.expr      = self.cloneExpr(cur.expr)
+                c.file_path = cur.file_path
+                c.line      = cur.line
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func clonePatFieldList(var self, head: *PatField) -> *PatField:
+            var out_h: *PatField = null
+            var out_t: *PatField = null
+            var cur = head
+            while cur != null:
+                val c = self.allocator.allocate(sizeof(PatField)) cast *PatField
+                c.kind      = cur.kind
+                c.name      = cur.name
+                c.is_mut    = cur.is_mut
+                c.int_val   = cur.int_val
+                c.file_path = cur.file_path
+                c.line      = cur.line
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneMatchArm(var self, src: *MatchArm) -> *MatchArm:
+            if src == null:
+                return null
+            val c = self.allocator.allocate(sizeof(MatchArm)) cast *MatchArm
+            c.pat_kind           = src.pat_kind
+            c.pat_mod_alias      = src.pat_mod_alias
+            c.pat_name           = src.pat_name
+            c.pat_var_name       = src.pat_var_name
+            c.pat_type_args      = self.cloneTypeRefList(src.pat_type_args)
+            c.pat_type_arg_count = src.pat_type_arg_count
+            c.pat_is_mut         = src.pat_is_mut
+            c.pat_val            = src.pat_val
+            c.pat_fields         = self.clonePatFieldList(src.pat_fields)
+            c.pat_field_count    = src.pat_field_count
+            c.inner_pat          = self.cloneMatchArm(src.inner_pat)
+            c.guard              = self.cloneExpr(src.guard)
+            c.body               = self.cloneExpr(src.body)
+            c.file_path          = src.file_path
+            c.line               = src.line
+            return c
+
+        func cloneMatchArmList(var self, head: *MatchArm) -> *MatchArm:
+            var out_h: *MatchArm = null
+            var out_t: *MatchArm = null
+            var cur = head
+            while cur != null:
+                val c = self.cloneMatchArm(cur)
+                c.next = null
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneExprList(var self, head: *Expr) -> *Expr:
+            var out_h: *Expr = null
+            var out_t: *Expr = null
+            var cur = head
+            while cur != null:
+                val c = self.cloneExpr(cur)
+                c.next = null
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneExpr(var self, src: *Expr) -> *Expr:
+            if src == null:
+                return null
+            val c = self.newExpr(src.kind, src.file_path, src.line)
+            c.op             = src.op
+            c.int_val        = src.int_val
+            c.mod_alias      = src.mod_alias
+            c.str_ptr        = src.str_ptr
+            c.str_len        = src.str_len
+            c.var_name       = src.var_name
+            c.auto_deref     = src.auto_deref
+            c.has_parens     = src.has_parens
+            if (src.kind == ExprKind::CALL || src.kind == ExprKind::CALL_INDIRECT ||
+                src.kind == ExprKind::METHOD_CALL || src.kind == ExprKind::IFACE_CALL ||
+                src.kind == ExprKind::ENUM_VAL):
+                c.lhs = self.cloneExprList(src.lhs)
+            else:
+                c.lhs = self.cloneExpr(src.lhs)
+            c.rhs            = self.cloneExpr(src.rhs)
+            c.extra          = self.cloneExpr(src.extra)
+            c.stmts          = self.cloneStmtList(src.stmts)
+            c.tref           = self.cloneTypeRef(src.tref)
+            c.type_args      = self.cloneTypeRefList(src.type_args)
+            c.type_arg_count = src.type_arg_count
+            c.field_inits    = self.cloneFieldInitList(src.field_inits)
+            c.arms           = self.cloneMatchArmList(src.arms)
+            return c
+
+        func cloneStmtList(var self, head: *Stmt) -> *Stmt:
+            var out_h: *Stmt = null
+            var out_t: *Stmt = null
+            var cur = head
+            while cur != null:
+                val c = self.newStmt(cur.kind, cur.file_path, cur.line)
+                c.name         = cur.name
+                c.is_mut       = cur.is_mut
+                c.is_inclusive = cur.is_inclusive
+                c.op           = cur.op
+                c.tref         = self.cloneTypeRef(cur.tref)
+                c.lhs          = self.cloneExpr(cur.lhs)
+                c.expr         = self.cloneExpr(cur.expr)
+                c.body         = self.cloneExpr(cur.body)
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneParamList(var self, head: *ParamDecl) -> *ParamDecl:
+            var out_h: *ParamDecl = null
+            var out_t: *ParamDecl = null
+            var cur = head
+            while cur != null:
+                val c = self.allocator.allocate(sizeof(ParamDecl)) cast *ParamDecl
+                c.name      = cur.name
+                c.is_mut    = cur.is_mut
+                c.tref      = self.cloneTypeRef(cur.tref)
+                c.file_path = cur.file_path
+                c.line      = cur.line
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneFieldList(var self, head: *FieldDecl, new_owner: *StructDecl) -> *FieldDecl:
+            var out_h: *FieldDecl = null
+            var out_t: *FieldDecl = null
+            var cur = head
+            while cur != null:
+                val c = self.allocator.allocate(sizeof(FieldDecl)) cast *FieldDecl
+                c.name      = cur.name
+                c.is_pub    = cur.is_pub
+                c.owner_obj = new_owner
+                c.tref      = self.cloneTypeRef(cur.tref)
+                c.file_path = cur.file_path
+                c.line      = cur.line
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneEnumVarList(var self, head: *EnumVar) -> *EnumVar:
+            var out_h: *EnumVar = null
+            var out_t: *EnumVar = null
+            var cur = head
+            while cur != null:
+                val c = self.allocator.allocate(sizeof(EnumVar)) cast *EnumVar
+                c.name        = cur.name
+                c.expr        = self.cloneExpr(cur.expr)
+                c.int_val     = cur.int_val
+                c.has_expr    = cur.has_expr
+                c.field_count = cur.field_count
+                c.file_path   = cur.file_path
+                c.line        = cur.line
+                var ef_h: *EnumField = null
+                var ef_t: *EnumField = null
+                var ef = cur.fields
+                while ef != null:
+                    val cef = self.allocator.allocate(sizeof(EnumField)) cast *EnumField
+                    cef.tref      = self.cloneTypeRef(ef.tref)
+                    cef.file_path = ef.file_path
+                    cef.line      = ef.line
+                    if ef_h == null:
+                        ef_h = cef
+                    else:
+                        ef_t.next = cef
+                    ef_t = cef
+                    ef = ef.next
+                c.fields = ef_h
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneImplList(var self, head: *ImplRef) -> *ImplRef:
+            var out_h: *ImplRef = null
+            var out_t: *ImplRef = null
+            var cur = head
+            while cur != null:
+                val c = self.allocator.allocate(sizeof(ImplRef)) cast *ImplRef
+                c.mod_alias = cur.mod_alias
+                c.name      = cur.name
+                c.file_path = cur.file_path
+                c.line      = cur.line
+                if out_h == null:
+                    out_h = c
+                else:
+                    out_t.next = c
+                out_t = c
+                cur = cur.next
+            return out_h
+
+        func cloneFnDecl(var self, src: *FnDecl, new_name: *u8, new_owner_obj: *StructDecl) -> *FnDecl:
+            val c = self.allocator.allocate(sizeof(FnDecl)) cast *FnDecl
+            c.name         = new_name
+            c.is_pub       = src.is_pub
+            c.owner_mod    = src.owner_mod
+            c.owner_obj    = new_owner_obj
+            c.has_self     = src.has_self
+            c.self_is_mut  = src.self_is_mut
+            c.is_override  = src.is_override
+            c.is_expr_body = src.is_expr_body
+            c.params       = self.cloneParamList(src.params)
+            c.param_count  = src.param_count
+            c.ret_tref     = self.cloneTypeRef(src.ret_tref)
+            c.body         = self.cloneExpr(src.body)
+            c.file_path    = src.file_path
+            c.line         = src.line
+            return c
 
         func newExpr(var self, kind: ExprKind, file_path: *u8, line: i64) -> *Expr:
             val ex = self.allocator.allocate(sizeof(Expr)) cast *Expr

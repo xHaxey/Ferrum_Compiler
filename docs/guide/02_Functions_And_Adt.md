@@ -112,3 +112,39 @@ pub func eval(expr: *Expr) -> i64:
   Gałąź ze strażnikiem `if` nie jest traktowana jako pokrywająca wariant bezwarunkowo.
 - Wieloliniowe gałęzie wcięte po `=>` oraz jednolinijkowe gałęzie z `return` / `escape` (`ok(v) => return v`, `err(e) => escape e`).
 - Gałąź rozbieżna (kończąca się `return` lub `escape`) nie narzuca typu pozostałym gałęziom wyrażenia `match`.
+
+---
+
+## 5. Generyki (`<T, ...>`) — monomorfizacja bez narzutu
+
+Ferrum wspiera parametry typów `<T, U, ...>` dla funkcji, struktur, unii, enumów (ADT) oraz obiektów (w tym z `implements`). Specjalizacje są generowane w czasie kompilacji (zero narzutu w runtime):
+
+```fe
+pub struct Pair<A, B>:
+    first: A
+    second: B
+
+pub enum Option<T>:
+    NONE
+    SOME(T)
+
+pub func swap<T>(a: *T, b: *T):
+    val tmp = *a
+    *a = *b
+    *b = tmp
+
+// Wywołanie jawne lub z inferencją argumentu typu:
+swap<i32>(&x, &y)
+swap(&fx, &fy)
+
+// Zagnieżdżone generyki (>> jest dzielone automatycznie):
+val nested = Pair<i32, Pair<f32, u8>> {
+    first: 1,
+    second: Pair<f32, u8> { first: 2.5, second: 3 }
+}
+
+// Dopasowanie wzorca dla generycznych ADT (wnioskowane lub jawne):
+val out = match opt:
+    Option::SOME(v) => v
+    Option::NONE    => 0
+```

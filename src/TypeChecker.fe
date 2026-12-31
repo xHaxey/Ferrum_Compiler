@@ -8,8 +8,20 @@ import compiler::diagnostics as diag
 import compiler::lexer as lex
 import compiler::ast
 
-const MAX_SCOPE_VARS: i64  = 512
-const MAX_SCOPE_DEPTH: i64 = 64
+const MAX_SCOPE_VARS: i64          = 512
+const MAX_SCOPE_DEPTH: i64         = 64
+const MAX_MONO_INSTANCES: i64      = 2048
+const MAX_TYPE_PARAM_BINDINGS: i64 = 128
+
+struct MonoEntry:
+    template_ptr: *u8
+    arg_types: *ast::TypeList
+    arg_count: i64
+    concrete_ptr: *u8
+
+struct PendingMonoFn:
+    fn_decl: *ast::FnDecl
+    next: *PendingMonoFn
 
 pub object TypeChecker:
     public:
@@ -26,7 +38,15 @@ pub object TypeChecker:
                 current_obj: null,
                 current_mod: null,
                 current_local_bytes: 0,
-                loop_depth: 0
+                loop_depth: 0,
+                mono_entries: allocator.allocate(MAX_MONO_INSTANCES * sizeof(MonoEntry)) cast *MonoEntry,
+                mono_count: 0,
+                pending_mono_head: null,
+                pending_mono_tail: null,
+                tp_names: allocator.allocate(MAX_TYPE_PARAM_BINDINGS * 8) cast **u8,
+                tp_types: allocator.allocate(MAX_TYPE_PARAM_BINDINGS * 8) cast **ast::Type,
+                tp_count: 0,
+                tp_base: 0
             }
 
         func checkProgram(var self) -> void ! diag::CompilerError:
@@ -37,15 +57,16 @@ pub object TypeChecker:
                 self.validateModuleUses(m)
                 m = m.next
 
-            // Allocate shell types for structs, objects, interfaces, and enums
+            // Allocate shell types for concrete structs, objects, interfaces, and enums (skip generic templates)
             m = self.ast_ctx.modules
             while m != null:
                 var sd = m.structs
                 while sd != null:
-                    val st = self.ast_ctx.newType(ast::TypeKind::STRUCT, 0, 1)
-                    st.name = sd.name
-                    st.decl = sd cast *u8
-                    sd.ty   = st
+                    if sd.type_param_count == 0:
+                        val st = self.ast_ctx.newType(ast::TypeKind::STRUCT, 0, 1)
+                        st.name = sd.name
+                        st.decl = sd cast *u8
+                        sd.ty   = st
                     sd = sd.next
                 var id = m.interfaces
                 while id != null:
@@ -56,20 +77,21 @@ pub object TypeChecker:
                     id = id.next
                 var ed = m.enums
                 while ed != null:
-                    val et = self.ast_ctx.newType(ast::TypeKind::ENUM, 8, 8)
-                    et.name = ed.name
-                    et.decl = ed cast *u8
-                    ed.ty   = et
+                    if ed.type_param_count == 0:
+                        val et = self.ast_ctx.newType(ast::TypeKind::ENUM, 8, 8)
+                        et.name = ed.name
+                        et.decl = ed cast *u8
+                        ed.ty   = et
                     ed = ed.next
                 m = m.next
 
-            // Resolve simple (non-ADT) enums first so constants can reference them
+            // Resolve simple (non-ADT, non-generic) enums first so constants can reference them
             m = self.ast_ctx.modules
             while m != null:
                 self.current_mod = m
                 var ed = m.enums
                 while ed != null:
-                    if !ed.is_adt:
+                    if !ed.is_adt && ed.type_param_count == 0:
                         self.resolveEnumLayout(ed)
                     ed = ed.next
                 m = m.next
@@ -84,17 +106,19 @@ pub object TypeChecker:
                     cd = cd.next
                 m = m.next
 
-            // Resolve struct/object layouts and ADT enum layouts
+            // Resolve concrete struct/object layouts and ADT enum layouts
             m = self.ast_ctx.modules
             while m != null:
                 self.current_mod = m
                 var sd = m.structs
                 while sd != null:
-                    self.resolveStructLayout(sd)
+                    if sd.type_param_count == 0 && sd.template_decl == null:
+                        self.resolveStructLayout(sd)
                     sd = sd.next
                 var ed = m.enums
                 while ed != null:
-                    self.resolveEnumLayout(ed)
+                    if ed.type_param_count == 0 && ed.template_decl == null:
+                        self.resolveEnumLayout(ed)
                     ed = ed.next
                 m = m.next
 
@@ -122,7 +146,7 @@ pub object TypeChecker:
                     gd = gd.next
                 m = m.next
 
-            // Resolve signatures of interfaces, externs, functions, and object methods
+            // Resolve signatures of interfaces, externs, concrete functions, and concrete object methods
             m = self.ast_ctx.modules
             while m != null:
                 self.current_mod = m
@@ -147,15 +171,16 @@ pub object TypeChecker:
                     xd = xd.next
                 var fd = m.fns
                 while fd != null:
-                    var fp = fd.params
-                    while fp != null:
-                        fp.ty = self.resolveType(fp.tref)
-                        fp = fp.next
-                    fd.ret_ty = self.resolveType(fd.ret_tref)
+                    if fd.type_param_count == 0 && fd.template_decl == null:
+                        var fp = fd.params
+                        while fp != null:
+                            fp.ty = self.resolveType(fp.tref)
+                            fp = fp.next
+                        fd.ret_ty = self.resolveType(fd.ret_tref)
                     fd = fd.next
                 var sd = m.structs
                 while sd != null:
-                    if sd.is_object:
+                    if sd.is_object && sd.type_param_count == 0 && sd.template_decl == null:
                         var md = sd.methods
                         while md != null:
                             var mp = md.params
@@ -177,13 +202,13 @@ pub object TypeChecker:
                     sd = sd.next
                 m = m.next
 
-            // Validate overrides and build vtables for direct implements
+            // Validate overrides and build vtables for direct implements (concrete objects)
             m = self.ast_ctx.modules
             while m != null:
                 self.current_mod = m
                 var sd = m.structs
                 while sd != null:
-                    if sd.is_object:
+                    if sd.is_object && sd.type_param_count == 0 && sd.template_decl == null:
                         var md = sd.methods
                         while md != null:
                             val base_m = sd.base_decl != null ? TypeChecker::findMethodInObj(sd.base_decl, md.name) : null
@@ -223,7 +248,7 @@ pub object TypeChecker:
             while m != null:
                 var sd = m.structs
                 while sd != null:
-                    if sd.is_object && sd.base_decl != null:
+                    if sd.is_object && sd.type_param_count == 0 && sd.template_decl == null && sd.base_decl != null:
                         var cur = sd.base_decl
                         while cur != null:
                             var ir = cur.impls
@@ -235,23 +260,42 @@ pub object TypeChecker:
                     sd = sd.next
                 m = m.next
 
-            // Type-check all function and method bodies (accumulating all errors across the program)
+            // Type-check all concrete function and method bodies
             m = self.ast_ctx.modules
             while m != null:
                 self.current_mod = m
                 var fd = m.fns
                 while fd != null:
-                    self.checkFunctionBody(fd)
+                    if fd.type_param_count == 0 && fd.template_decl == null:
+                        self.checkFunctionBody(fd)
                     fd = fd.next
                 var sd = m.structs
                 while sd != null:
-                    if sd.is_object:
+                    if sd.is_object && sd.type_param_count == 0 && sd.template_decl == null:
                         var md = sd.methods
                         while md != null:
                             self.checkFunctionBody(md)
                             md = md.method_next
                     sd = sd.next
                 m = m.next
+
+            // Drain monomorphized functions and generic object methods until fixed point
+            while self.pending_mono_head != null:
+                val node = self.pending_mono_head
+                self.pending_mono_head = node.next
+                if self.pending_mono_head == null:
+                    self.pending_mono_tail = null
+                val mfn = node.fn_decl
+                val saved_mod  = self.current_mod
+                val saved_base = self.tp_base
+                val saved_cnt  = self.tp_count
+                self.current_mod = mfn.owner_mod
+                self.tp_base     = self.tp_count
+                self.pushTypeBindings(mfn.mono_param_names, mfn.mono_param_types)
+                self.checkFunctionBody(mfn)
+                self.tp_base     = saved_base
+                self.tp_count    = saved_cnt
+                self.current_mod = saved_mod
 
             if self.diagnostics.hasErrors():
                 escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::TYPE_CHECKER, "type checking failed")
@@ -270,6 +314,14 @@ pub object TypeChecker:
         current_mod: *ast::Module
         current_local_bytes: i64
         loop_depth: i64
+        mono_entries: *MonoEntry
+        mono_count: i64
+        pending_mono_head: *PendingMonoFn
+        pending_mono_tail: *PendingMonoFn
+        tp_names: **u8
+        tp_types: **ast::Type
+        tp_count: i64
+        tp_base: i64
 
         func reportError(var self, file_path: *u8, line: i64, message: *u8):
             self.diagnostics.reportError(diag::ErrorPhase::TYPE_CHECKER, file_path, line, message)
@@ -788,6 +840,361 @@ pub object TypeChecker:
             self.reportError(fl, ln, "expression is not a compile-time constant")
             return 0
 
+        // === Generic monomorphization ===
+
+        func lookupTypeParam(self, name: *u8) -> *ast::Type:
+            var idx = self.tp_count
+            while idx > self.tp_base:
+                idx -= 1
+                if str::equals(self.tp_names[idx], name):
+                    return self.tp_types[idx]
+            return null
+
+        func pushTypeBindings(var self, params: *ast::TypeParam, types: *ast::TypeList):
+            var p = params
+            var t = types
+            while p != null && t != null:
+                if self.tp_count < MAX_TYPE_PARAM_BINDINGS:
+                    self.tp_names[self.tp_count] = p.name
+                    self.tp_types[self.tp_count] = t.ty
+                    self.tp_count += 1
+                p = p.next
+                t = t.next
+
+        func resolveTypeArgList(var self, head: *ast::TypeRef) -> *ast::TypeList:
+            var out_h: *ast::TypeList = null
+            var out_t: *ast::TypeList = null
+            var cur = head
+            while cur != null:
+                val n = self.allocator.allocate(sizeof(ast::TypeList)) cast *ast::TypeList
+                n.ty = self.resolveType(cur)
+                self.ensureTypeLayout(n.ty)
+                if out_h == null:
+                    out_h = n
+                else:
+                    out_t.next = n
+                out_t = n
+                cur = cur.next
+            return out_h
+
+        func appendMangledType(buffer: *alloc::ByteBuffer, ty: *ast::Type):
+            if ty == null:
+                buffer.writeCString("void")
+                return
+            match ty.kind:
+                ast::TypeKind::VOID      => buffer.writeCString("void")
+                ast::TypeKind::BOOL      => buffer.writeCString("bool")
+                ast::TypeKind::I8        => buffer.writeCString("i8")
+                ast::TypeKind::I16       => buffer.writeCString("i16")
+                ast::TypeKind::I32       => buffer.writeCString("i32")
+                ast::TypeKind::I64       => buffer.writeCString("i64")
+                ast::TypeKind::U8        => buffer.writeCString("u8")
+                ast::TypeKind::U16       => buffer.writeCString("u16")
+                ast::TypeKind::U32       => buffer.writeCString("u32")
+                ast::TypeKind::U64       => buffer.writeCString("u64")
+                ast::TypeKind::F32       => buffer.writeCString("f32")
+                ast::TypeKind::F64       => buffer.writeCString("f64")
+                ast::TypeKind::PTR =>
+                    buffer.writeCString("ptr_")
+                    TypeChecker::appendMangledType(buffer, ty.elem)
+                ast::TypeKind::SLICE =>
+                    buffer.writeCString("slice_")
+                    TypeChecker::appendMangledType(buffer, ty.elem)
+                ast::TypeKind::ARRAY =>
+                    buffer.writeCString("arr")
+                    buffer.writeI64Decimal(ty.count)
+                    buffer.writeByte('_')
+                    TypeChecker::appendMangledType(buffer, ty.elem)
+                ast::TypeKind::RESULT =>
+                    buffer.writeCString("res_")
+                    TypeChecker::appendMangledType(buffer, ty.ok_ty)
+                    buffer.writeByte('_')
+                    TypeChecker::appendMangledType(buffer, ty.err_ty)
+                ast::TypeKind::FN_PTR =>
+                    buffer.writeCString("fn")
+                    buffer.writeI64Decimal(ty.fn_param_count)
+                _ =>
+                    buffer.writeCString(ty.name != null ? ty.name : "T")
+
+        func mangleMonoName(self, base_name: *u8, arg_types: *ast::TypeList) -> *u8:
+            var bb = alloc::ByteBuffer::create(self.allocator, 64)
+            bb.writeCString(base_name)
+            var cur = arg_types
+            while cur != null:
+                bb.writeCString("__")
+                TypeChecker::appendMangledType(&bb, cur.ty)
+                cur = cur.next
+            return bb.asCString()
+
+        func findMonoInstance(self, template_ptr: *u8, arg_types: *ast::TypeList, arg_count: i64) -> *u8:
+            for i in 0..self.mono_count:
+                val e = &self.mono_entries[i]
+                if e.template_ptr == template_ptr && e.arg_count == arg_count:
+                    var a = e.arg_types
+                    var b = arg_types
+                    var matched = true
+                    while a != null && b != null:
+                        if !ast::typesEqual(a.ty, b.ty):
+                            matched = false
+                            break
+                        a = a.next
+                        b = b.next
+                    if matched:
+                        return e.concrete_ptr
+            return null
+
+        func registerMonoInstance(var self, template_ptr: *u8, arg_types: *ast::TypeList, arg_count: i64, concrete_ptr: *u8):
+            if self.mono_count < MAX_MONO_INSTANCES:
+                val e = &self.mono_entries[self.mono_count]
+                self.mono_count += 1
+                e.template_ptr = template_ptr
+                e.arg_types    = arg_types
+                e.arg_count    = arg_count
+                e.concrete_ptr = concrete_ptr
+
+        func enqueueMonoFn(var self, fnd: *ast::FnDecl):
+            val node = self.allocator.allocate(sizeof(PendingMonoFn)) cast *PendingMonoFn
+            node.fn_decl = fnd
+            node.next    = null
+            if self.pending_mono_head == null:
+                self.pending_mono_head = node
+            else:
+                self.pending_mono_tail.next = node
+            self.pending_mono_tail = node
+
+        func instantiateStruct(var self, tmpl: *ast::StructDecl, arg_types: *ast::TypeList, arg_count: i64, fl: *u8, ln: i64) -> *ast::StructDecl:
+            if arg_count != tmpl.type_param_count:
+                self.reportError(fl, ln, "wrong number of generic type arguments for struct/object/union")
+                return null
+            val cached = self.findMonoInstance(tmpl cast *u8, arg_types, arg_count)
+            if cached != null:
+                return cached cast *ast::StructDecl
+
+            val sd = self.allocator.allocate(sizeof(ast::StructDecl)) cast *ast::StructDecl
+            sd.name             = self.mangleMonoName(tmpl.name, arg_types)
+            sd.is_pub           = tmpl.is_pub
+            sd.is_object        = tmpl.is_object
+            sd.is_union         = tmpl.is_union
+            sd.is_packed        = tmpl.is_packed
+            sd.align_expr       = self.ast_ctx.cloneExpr(tmpl.align_expr)
+            sd.owner_mod        = tmpl.owner_mod
+            sd.type_param_count = 0
+            sd.template_decl    = tmpl
+            sd.mono_args        = arg_types
+            sd.base_mod_alias   = tmpl.base_mod_alias
+            sd.base_name        = tmpl.base_name
+            sd.fields           = self.ast_ctx.cloneFieldList(tmpl.fields, sd)
+            sd.impls            = self.ast_ctx.cloneImplList(tmpl.impls)
+            sd.file_path        = tmpl.file_path
+            sd.line             = tmpl.line
+
+            val st = self.ast_ctx.newType(ast::TypeKind::STRUCT, 0, 1)
+            st.name = sd.name
+            st.decl = sd cast *u8
+            sd.ty   = st
+
+            // Clone methods for generic objects
+            if sd.is_object:
+                var mh: *ast::FnDecl = null
+                var mt: *ast::FnDecl = null
+                var md = tmpl.methods
+                while md != null:
+                    val cmd = self.ast_ctx.cloneFnDecl(md, md.name, sd)
+                    cmd.template_decl    = md
+                    cmd.mono_param_names = tmpl.type_params
+                    cmd.mono_param_types = arg_types
+                    cmd.mono_param_count = arg_count
+                    if mh == null:
+                        mh = cmd
+                    else:
+                        mt.method_next = cmd
+                    mt = cmd
+                    md = md.method_next
+                sd.methods = mh
+
+            // Register before resolving layout so recursive generics like *Node<T> resolve cleanly
+            self.registerMonoInstance(tmpl cast *u8, arg_types, arg_count, sd cast *u8)
+            if tmpl.owner_mod.structs == null:
+                tmpl.owner_mod.structs = sd
+            else:
+                var tail = tmpl.owner_mod.structs
+                while tail.next != null:
+                    tail = tail.next
+                tail.next = sd
+
+            val saved_mod  = self.current_mod
+            val saved_base = self.tp_base
+            val saved_cnt  = self.tp_count
+            self.current_mod = tmpl.owner_mod
+            self.tp_base     = self.tp_count
+            self.pushTypeBindings(tmpl.type_params, arg_types)
+
+            self.resolveStructLayout(sd)
+            if sd.is_object:
+                var cmd = sd.methods
+                while cmd != null:
+                    var mp = cmd.params
+                    while mp != null:
+                        mp.ty = self.resolveType(mp.tref)
+                        mp = mp.next
+                    if cmd.has_self:
+                        val sp = self.allocator.allocate(sizeof(ast::ParamDecl)) cast *ast::ParamDecl
+                        sp.name      = "self"
+                        sp.is_mut    = false
+                        sp.ty        = self.ast_ctx.ptrType(sd.ty)
+                        sp.file_path = cmd.file_path
+                        sp.line      = cmd.line
+                        sp.next      = cmd.params
+                        cmd.params   = sp
+                        cmd.param_count += 1
+                    cmd.ret_ty = self.resolveType(cmd.ret_tref)
+                    self.enqueueMonoFn(cmd)
+                    cmd = cmd.method_next
+                var ir = sd.impls
+                while ir != null:
+                    val id = self.findIfaceQ(ir.mod_alias, ir.name, ir.file_path, ir.line)
+                    if id == null:
+                        self.reportError(ir.file_path, ir.line, "unknown interface in 'implements'")
+                    else:
+                        ir.iface = id
+                        self.registerVTable(sd, id, ir.file_path, ir.line)
+                    ir = ir.next
+
+            self.tp_base     = saved_base
+            self.tp_count    = saved_cnt
+            self.current_mod = saved_mod
+            return sd
+
+        func instantiateEnum(var self, tmpl: *ast::EnumDecl, arg_types: *ast::TypeList, arg_count: i64, fl: *u8, ln: i64) -> *ast::EnumDecl:
+            if arg_count != tmpl.type_param_count:
+                self.reportError(fl, ln, "wrong number of generic type arguments for enum")
+                return null
+            val cached = self.findMonoInstance(tmpl cast *u8, arg_types, arg_count)
+            if cached != null:
+                return cached cast *ast::EnumDecl
+
+            val ed = self.allocator.allocate(sizeof(ast::EnumDecl)) cast *ast::EnumDecl
+            ed.name             = self.mangleMonoName(tmpl.name, arg_types)
+            ed.is_pub           = tmpl.is_pub
+            ed.owner_mod        = tmpl.owner_mod
+            ed.type_param_count = 0
+            ed.template_decl    = tmpl
+            ed.mono_args        = arg_types
+            ed.variants         = self.ast_ctx.cloneEnumVarList(tmpl.variants)
+            ed.variant_count    = tmpl.variant_count
+            ed.is_adt           = tmpl.is_adt
+            ed.file_path        = tmpl.file_path
+            ed.line             = tmpl.line
+
+            val et = self.ast_ctx.newType(ast::TypeKind::ENUM, 8, 8)
+            et.name = ed.name
+            et.decl = ed cast *u8
+            ed.ty   = et
+
+            self.registerMonoInstance(tmpl cast *u8, arg_types, arg_count, ed cast *u8)
+            if tmpl.owner_mod.enums == null:
+                tmpl.owner_mod.enums = ed
+            else:
+                var tail = tmpl.owner_mod.enums
+                while tail.next != null:
+                    tail = tail.next
+                tail.next = ed
+
+            val saved_mod  = self.current_mod
+            val saved_base = self.tp_base
+            val saved_cnt  = self.tp_count
+            self.current_mod = tmpl.owner_mod
+            self.tp_base     = self.tp_count
+            self.pushTypeBindings(tmpl.type_params, arg_types)
+            self.resolveEnumLayout(ed)
+            self.tp_base     = saved_base
+            self.tp_count    = saved_cnt
+            self.current_mod = saved_mod
+            return ed
+
+        func instantiateFn(var self, tmpl: *ast::FnDecl, arg_types: *ast::TypeList, arg_count: i64, fl: *u8, ln: i64) -> *ast::FnDecl:
+            if arg_count != tmpl.type_param_count:
+                self.reportError(fl, ln, "wrong number of generic type arguments for function")
+                return null
+            val cached = self.findMonoInstance(tmpl cast *u8, arg_types, arg_count)
+            if cached != null:
+                return cached cast *ast::FnDecl
+
+            val fnd = self.ast_ctx.cloneFnDecl(tmpl, self.mangleMonoName(tmpl.name, arg_types), tmpl.owner_obj)
+            fnd.type_param_count = 0
+            fnd.template_decl    = tmpl
+            fnd.mono_param_names = tmpl.type_params
+            fnd.mono_param_types = arg_types
+            fnd.mono_param_count = arg_count
+
+            self.registerMonoInstance(tmpl cast *u8, arg_types, arg_count, fnd cast *u8)
+            if tmpl.owner_mod.fns == null:
+                tmpl.owner_mod.fns = fnd
+            else:
+                var tail = tmpl.owner_mod.fns
+                while tail.next != null:
+                    tail = tail.next
+                tail.next = fnd
+
+            val saved_mod  = self.current_mod
+            val saved_base = self.tp_base
+            val saved_cnt  = self.tp_count
+            self.current_mod = tmpl.owner_mod
+            self.tp_base     = self.tp_count
+            self.pushTypeBindings(tmpl.type_params, arg_types)
+            var fp = fnd.params
+            while fp != null:
+                fp.ty = self.resolveType(fp.tref)
+                fp = fp.next
+            fnd.ret_ty = self.resolveType(fnd.ret_tref)
+            self.tp_base     = saved_base
+            self.tp_count    = saved_cnt
+            self.current_mod = saved_mod
+
+            self.enqueueMonoFn(fnd)
+            return fnd
+
+        func matchTypePattern(self, pattern: *ast::TypeRef, actual: *ast::Type, tparams: *ast::TypeParam, inferred: **ast::Type, tp_count: i64):
+            if pattern == null || actual == null || actual.kind == ast::TypeKind::ERROR:
+                return
+            if pattern.kind == ast::TypeRefKind::NAMED && pattern.mod_alias == null && pattern.type_arg_count == 0:
+                var idx = 0
+                var tp = tparams
+                while tp != null && idx < tp_count:
+                    if str::equals(tp.name, pattern.name):
+                        if inferred[idx] == null:
+                            inferred[idx] = self.materializeType(actual)
+                        return
+                    idx += 1
+                    tp = tp.next
+            if pattern.kind == ast::TypeRefKind::PTR && actual.kind == ast::TypeKind::PTR:
+                self.matchTypePattern(pattern.inner, actual.elem, tparams, inferred, tp_count)
+                return
+            if pattern.kind == ast::TypeRefKind::SLICE && actual.kind == ast::TypeKind::SLICE:
+                self.matchTypePattern(pattern.inner, actual.elem, tparams, inferred, tp_count)
+                return
+            if pattern.kind == ast::TypeRefKind::ARRAY && actual.kind == ast::TypeKind::ARRAY:
+                self.matchTypePattern(pattern.inner, actual.elem, tparams, inferred, tp_count)
+                return
+            if pattern.kind == ast::TypeRefKind::RESULT && actual.kind == ast::TypeKind::RESULT:
+                self.matchTypePattern(pattern.inner, actual.ok_ty, tparams, inferred, tp_count)
+                self.matchTypePattern(pattern.err_tref, actual.err_ty, tparams, inferred, tp_count)
+                return
+            if pattern.kind == ast::TypeRefKind::NAMED && pattern.type_arg_count > 0:
+                var mono_args: *ast::TypeList = null
+                if actual.kind == ast::TypeKind::STRUCT:
+                    val sd = actual.decl cast *ast::StructDecl
+                    mono_args = sd.mono_args
+                elif actual.kind == ast::TypeKind::ENUM:
+                    val ed = actual.decl cast *ast::EnumDecl
+                    mono_args = ed.mono_args
+                var pa = pattern.type_args
+                var ma = mono_args
+                while pa != null && ma != null:
+                    self.matchTypePattern(pa, ma.ty, tparams, inferred, tp_count)
+                    pa = pa.next
+                    ma = ma.next
+
         // === Type resolution ===
 
         func ensureTypeLayout(var self, t: *ast::Type):
@@ -797,7 +1204,7 @@ pub object TypeChecker:
                 self.resolveStructLayout(t.decl cast *ast::StructDecl)
             elif t.kind == ast::TypeKind::ENUM:
                 self.resolveEnumLayout(t.decl cast *ast::EnumDecl)
-            elif t.kind == ast::TypeKind::ARRAY:
+            elif t.kind == ast::TypeKind::ARRAY || t.kind == ast::TypeKind::SLICE:
                 self.ensureTypeLayout(t.elem)
             elif t.kind == ast::TypeKind::RESULT:
                 self.ensureTypeLayout(t.ok_ty)
@@ -807,8 +1214,12 @@ pub object TypeChecker:
             if tref == null:
                 return self.ast_ctx.void_type
             return match tref.kind:
-                ast::TypeRefKind::PRIM => tref.ty
-                ast::TypeRefKind::PTR  => self.ast_ctx.ptrType(self.resolveType(tref.inner))
+                ast::TypeRefKind::PRIM  => tref.ty
+                ast::TypeRefKind::PTR   => self.ast_ctx.ptrType(self.resolveType(tref.inner))
+                ast::TypeRefKind::SLICE =>
+                    val elem = self.resolveType(tref.inner)
+                    self.ensureTypeLayout(elem)
+                    self.ast_ctx.sliceType(elem)
                 ast::TypeRefKind::ARRAY =>
                     val elem = self.resolveType(tref.inner)
                     self.ensureTypeLayout(elem)
@@ -852,14 +1263,34 @@ pub object TypeChecker:
                     t.fn_ret         = tref.inner != null ? self.resolveType(tref.inner) : self.ast_ctx.void_type
                     t
                 ast::TypeRefKind::NAMED =>
+                    if tref.mod_alias == null && tref.type_arg_count == 0:
+                        val bound = self.lookupTypeParam(tref.name)
+                        if bound != null:
+                            return bound
+                        if self.current_obj != null && self.current_obj.template_decl != null && str::equals(tref.name, self.current_obj.template_decl.name):
+                            return self.current_obj.ty
                     val sd = self.findStructQ(tref.mod_alias, tref.name, tref.file_path, tref.line)
                     if sd != null:
+                        if sd.type_param_count > 0:
+                            val arg_tl = self.resolveTypeArgList(tref.type_args)
+                            val concrete = self.instantiateStruct(sd, arg_tl, tref.type_arg_count, tref.file_path, tref.line)
+                            return concrete != null ? concrete.ty : self.ast_ctx.error_type
+                        if tref.type_arg_count > 0:
+                            self.reportError(tref.file_path, tref.line, "non-generic type cannot take generic arguments")
+                            return self.ast_ctx.error_type
                         return sd.ty
                     val id = self.findIfaceQ(tref.mod_alias, tref.name, tref.file_path, tref.line)
                     if id != null:
                         return id.ty
                     val ed = self.findEnumQ(tref.mod_alias, tref.name, tref.file_path, tref.line)
                     if ed != null:
+                        if ed.type_param_count > 0:
+                            val arg_tl = self.resolveTypeArgList(tref.type_args)
+                            val concrete = self.instantiateEnum(ed, arg_tl, tref.type_arg_count, tref.file_path, tref.line)
+                            return concrete != null ? concrete.ty : self.ast_ctx.error_type
+                        if tref.type_arg_count > 0:
+                            self.reportError(tref.file_path, tref.line, "non-generic enum cannot take generic arguments")
+                            return self.ast_ctx.error_type
                         return ed.ty
                     self.reportError(tref.file_path, tref.line, "unknown type name")
                     self.ast_ctx.error_type
@@ -1171,6 +1602,10 @@ pub object TypeChecker:
             if (k == ast::ExprKind::UNARY && lhs.op == lex::TokenKind::STAR) || k == ast::ExprKind::INDEX:
                 return
             if k == ast::ExprKind::FIELD:
+                val base_ty = lhs.lhs.ty
+                if base_ty != null && (base_ty.kind == ast::TypeKind::SLICE || (base_ty.kind == ast::TypeKind::PTR && base_ty.elem.kind == ast::TypeKind::SLICE)):
+                    self.reportError(lhs.file_path, lhs.line, "cannot assign to read-only slice field '.ptr' or '.len'")
+                    return
                 if lhs.auto_deref:
                     return
                 self.checkAssignable(lhs.lhs)
@@ -1219,7 +1654,13 @@ pub object TypeChecker:
                     self.reportError(pat.file_path, pat.line, "enum pattern requires enum match value")
                     return false
                 val ed_scrut = st.decl cast *ast::EnumDecl
-                val ed = self.findEnumQ(pat.pat_mod_alias, pat.pat_name, pat.file_path, pat.line)
+                var ed = self.findEnumQ(pat.pat_mod_alias, pat.pat_name, pat.file_path, pat.line)
+                if ed != null && ed.type_param_count > 0:
+                    if pat.pat_type_arg_count > 0:
+                        val arg_tl = self.resolveTypeArgList(pat.pat_type_args)
+                        ed = self.instantiateEnum(ed, arg_tl, pat.pat_type_arg_count, pat.file_path, pat.line)
+                    elif ed_scrut.template_decl == ed:
+                        ed = ed_scrut
                 if ed == null || ed != ed_scrut:
                     self.reportError(pat.file_path, pat.line, "match pattern enum type mismatch")
                     return false
@@ -1325,7 +1766,15 @@ pub object TypeChecker:
                         ex.mod_alias = ex.str_ptr
                         ex.str_ptr   = ex.var_name
                         return self.checkExpr(ex)
-                val obj_sd = self.findStructQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                var obj_sd = self.findStructQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if obj_sd != null && obj_sd.type_param_count > 0:
+                    if ex.type_arg_count > 0:
+                        val arg_tl = self.resolveTypeArgList(ex.type_args)
+                        obj_sd = self.instantiateStruct(obj_sd, arg_tl, ex.type_arg_count, fl, ln)
+                    elif self.current_obj != null && self.current_obj.template_decl == obj_sd:
+                        obj_sd = self.current_obj
+                    else:
+                        return self.failExpr(ex, "generic object requires explicit type arguments '<...>'")
                 if obj_sd != null && obj_sd.is_object:
                     val md = TypeChecker::findMethodInObj(obj_sd, ex.var_name)
                     if md == null:
@@ -1366,7 +1815,13 @@ pub object TypeChecker:
                     if !ast::isScalarType(md.ret_ty) && md.ret_ty.kind != ast::TypeKind::VOID:
                         ex.tmp_disp = self.allocLocalSlot(md.ret_ty)
                     return md.ret_ty
-                val ed = self.findEnumQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                var ed = self.findEnumQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if ed != null && ed.type_param_count > 0:
+                    if ex.type_arg_count > 0:
+                        val arg_tl = self.resolveTypeArgList(ex.type_args)
+                        ed = self.instantiateEnum(ed, arg_tl, ex.type_arg_count, fl, ln)
+                    else:
+                        return self.failExpr(ex, "generic enum requires explicit type arguments '<...>'")
                 if ed == null:
                     return self.failExpr(ex, "undefined enum")
                 var ev = ed.variants
@@ -1401,7 +1856,15 @@ pub object TypeChecker:
                 return self.failExpr(ex, "undefined enum variant")
 
             if k == ast::ExprKind::STRUCT_LIT:
-                val sd = self.findStructQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                var sd = self.findStructQ(ex.mod_alias, ex.str_ptr, fl, ln)
+                if sd != null && sd.type_param_count > 0:
+                    if ex.type_arg_count > 0:
+                        val arg_tl = self.resolveTypeArgList(ex.type_args)
+                        sd = self.instantiateStruct(sd, arg_tl, ex.type_arg_count, fl, ln)
+                    elif self.current_obj != null && self.current_obj.template_decl == sd:
+                        sd = self.current_obj
+                    else:
+                        return self.failExpr(ex, "generic struct/object/union literal requires explicit type arguments '<...>'")
                 if sd == null:
                     return self.failExpr(ex, "undefined struct in struct literal")
                 var nf = 0
@@ -1551,23 +2014,57 @@ pub object TypeChecker:
                     return self.ast_ctx.error_type
                 if !ast::isIntType(it):
                     return self.failExpr(ex, "index must be an integer")
-                if bt.kind != ast::TypeKind::PTR && bt.kind != ast::TypeKind::ARRAY:
-                    return self.failExpr(ex, "cannot index non-pointer / non-array type")
+                if bt.kind != ast::TypeKind::PTR && bt.kind != ast::TypeKind::ARRAY && bt.kind != ast::TypeKind::SLICE:
+                    return self.failExpr(ex, "cannot index non-pointer / non-array / non-slice type")
                 ex.ty = bt.elem
                 return bt.elem
+
+            if k == ast::ExprKind::SLICE:
+                val bt = self.checkExpr(ex.lhs)
+                if bt.kind == ast::TypeKind::ERROR:
+                    ex.ty = self.ast_ctx.error_type
+                    return self.ast_ctx.error_type
+                if bt.kind != ast::TypeKind::SLICE && bt.kind != ast::TypeKind::ARRAY && bt.kind != ast::TypeKind::PTR:
+                    return self.failExpr(ex, "slicing requires slice, array, or pointer")
+                if bt.kind == ast::TypeKind::PTR && ex.extra == null:
+                    return self.failExpr(ex, "slicing a raw pointer requires an end bound (ptr[start..end])")
+                if ex.rhs != null:
+                    val st_ty = self.checkExpr(ex.rhs)
+                    if st_ty.kind != ast::TypeKind::ERROR && !ast::isIntType(st_ty):
+                        self.reportError(ex.rhs.file_path, ex.rhs.line, "slice start bound must be an integer")
+                if ex.extra != null:
+                    val en_ty = self.checkExpr(ex.extra)
+                    if en_ty.kind != ast::TypeKind::ERROR && !ast::isIntType(en_ty):
+                        self.reportError(ex.extra.file_path, ex.extra.line, "slice end bound must be an integer")
+                val sty = self.ast_ctx.sliceType(bt.elem)
+                ex.ty       = sty
+                ex.tmp_disp = self.allocLocalSlot(sty)
+                return sty
 
             if k == ast::ExprKind::FIELD:
                 val ot = self.checkExpr(ex.lhs)
                 if ot.kind == ast::TypeKind::ERROR:
                     ex.ty = self.ast_ctx.error_type
                     return self.ast_ctx.error_type
+                if ot.kind == ast::TypeKind::SLICE || (ot.kind == ast::TypeKind::PTR && ot.elem.kind == ast::TypeKind::SLICE):
+                    val sl_ty = ot.kind == ast::TypeKind::SLICE ? ot : ot.elem
+                    ex.auto_deref = ot.kind == ast::TypeKind::PTR
+                    if str::equals(ex.str_ptr, "ptr"):
+                        ex.int_val = 0
+                        ex.ty      = self.ast_ctx.ptrType(sl_ty.elem)
+                        return ex.ty
+                    if str::equals(ex.str_ptr, "len"):
+                        ex.int_val = 8
+                        ex.ty      = self.ast_ctx.i64_type
+                        return ex.ty
+                    return self.failExpr(ex, "slice only has '.ptr' and '.len' fields")
                 var st_ty = ot
                 var auto_deref = false
                 if ot.kind == ast::TypeKind::PTR && ot.elem.kind == ast::TypeKind::STRUCT:
                     st_ty = ot.elem
                     auto_deref = true
                 if st_ty.kind != ast::TypeKind::STRUCT:
-                    return self.failExpr(ex, "field access requires struct or *struct")
+                    return self.failExpr(ex, "field access requires struct, slice, or *struct")
                 val sd = st_ty.decl cast *ast::StructDecl
                 val fd = TypeChecker::findField(sd, ex.str_ptr)
                 if fd == null:
@@ -1660,9 +2157,49 @@ pub object TypeChecker:
                 var params: *ast::ParamDecl = null
                 var pcount = 0
                 var rty = self.ast_ctx.void_type
+                var args_already_checked = false
 
-                val fnd = self.findFnQ(ex.mod_alias, cname, fl, ln)
+                var fnd = self.findFnQ(ex.mod_alias, cname, fl, ln)
                 if fnd != null:
+                    if fnd.type_param_count > 0:
+                        if ex.type_arg_count > 0:
+                            val arg_tl = self.resolveTypeArgList(ex.type_args)
+                            fnd = self.instantiateFn(fnd, arg_tl, ex.type_arg_count, fl, ln)
+                            if fnd == null:
+                                ex.ty = self.ast_ctx.error_type
+                                return self.ast_ctx.error_type
+                        else:
+                            if ex.int_val != fnd.param_count:
+                                return self.failExpr(ex, "wrong number of arguments in generic function call")
+                            val inferred = self.allocator.allocate(fnd.type_param_count * 8) cast **ast::Type
+                            for ii in 0..fnd.type_param_count:
+                                inferred[ii] = null
+                            var a_chk = ex.lhs
+                            var p_chk = fnd.params
+                            while a_chk != null && p_chk != null:
+                                val at = self.checkExpr(a_chk)
+                                self.matchTypePattern(p_chk.tref, at, fnd.type_params, inferred, fnd.type_param_count)
+                                a_chk = a_chk.next
+                                p_chk = p_chk.next
+                            args_already_checked = true
+                            var arg_tl_h: *ast::TypeList = null
+                            var arg_tl_t: *ast::TypeList = null
+                            for ii in 0..fnd.type_param_count:
+                                if inferred[ii] == null:
+                                    return self.failExpr(ex, "cannot infer generic type argument; specify explicitly with '<...>'")
+                                val n = self.allocator.allocate(sizeof(ast::TypeList)) cast *ast::TypeList
+                                n.ty = inferred[ii]
+                                if arg_tl_h == null:
+                                    arg_tl_h = n
+                                else:
+                                    arg_tl_t.next = n
+                                arg_tl_t = n
+                            fnd = self.instantiateFn(fnd, arg_tl_h, fnd.type_param_count, fl, ln)
+                            if fnd == null:
+                                ex.ty = self.ast_ctx.error_type
+                                return self.ast_ctx.error_type
+                    elif ex.type_arg_count > 0:
+                        return self.failExpr(ex, "non-generic function cannot take generic type arguments")
                     ex.sym_kind = ast::SymKind::FN
                     ex.sym_ptr  = fnd cast *u8
                     params = fnd.params
@@ -1692,7 +2229,7 @@ pub object TypeChecker:
                 var prev_arg: *ast::Expr = null
                 var pd = params
                 while arg != null:
-                    val at = self.checkExpr(arg)
+                    val at = args_already_checked ? arg.ty : self.checkExpr(arg)
                     if !self.canCoerce(pd.ty, at):
                         self.reportError(arg.file_path, arg.line, "argument type mismatch in function call")
                     val nxt = arg.next
@@ -2197,14 +2734,21 @@ pub object TypeChecker:
                 return
 
             if k == ast::StmtKind::FOR:
-                val st_ty = self.checkExpr(st.lhs)
-                val en_ty = self.checkExpr(st.expr)
-                val ut = self.unifyTypes(st_ty, en_ty)
                 var iter_ty = self.ast_ctx.i64_type
-                if ut == null || (!ast::isIntType(ut) && ut.kind != ast::TypeKind::ERROR):
-                    self.reportError(fl, ln, "for range bounds must be matching integers")
+                if st.expr == null:
+                    val src_ty = self.checkExpr(st.lhs)
+                    if src_ty.kind == ast::TypeKind::SLICE || src_ty.kind == ast::TypeKind::ARRAY:
+                        iter_ty = src_ty.elem
+                    elif src_ty.kind != ast::TypeKind::ERROR:
+                        self.reportError(fl, ln, "for-in loop requires a range (a..b), slice, or array")
                 else:
-                    iter_ty = self.materializeType(ut)
+                    val st_ty = self.checkExpr(st.lhs)
+                    val en_ty = self.checkExpr(st.expr)
+                    val ut = self.unifyTypes(st_ty, en_ty)
+                    if ut == null || (!ast::isIntType(ut) && ut.kind != ast::TypeKind::ERROR):
+                        self.reportError(fl, ln, "for range bounds must be matching integers")
+                    else:
+                        iter_ty = self.materializeType(ut)
                 self.scopePush()
                 val vs = self.allocator.allocate(sizeof(ast::VarSym)) cast *ast::VarSym
                 vs.name      = st.name

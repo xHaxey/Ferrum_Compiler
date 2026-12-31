@@ -55,7 +55,8 @@ Wszystkie wskaźniki i natywne słowa mają **zawsze 64 bity (8 bajtów)**.
 ### Typy złożone i pochodne
 - **Wskaźniki:** `*T` (`&x` pobiera adres l-wartości, `*p` dereferencjonuje, `p[i]` indeksuje, `null` pasuje do dowolnego `*T`).
 - **Tablice o stałym rozmiarze:** `[T; N]` (np. `var scratch: [u8; 256]`; można rzutować na wskaźnik: `scratch cast *u8`).
-- **Struktury, obiekty, interfejsy, enumy (ADT):** patrz rozdziały [02](02_Functions_And_Adt.md) i [03](03_Oop_And_Interfaces.md).
+- **Slice'y (`[]T`):** 16-bajtowy widok `{ ptr: *T, len: i64 }` bez alokacji (`arr[..]`, `arr[1..4]`, `s[..3]`, `s[2..]`, `ptr[0..n]`). Pola `.ptr` i `.len` są tylko do odczytu; indeksowanie `s[i]` oraz krojenie `s[a..b]` posiadają domyślny runtime bounds check (wyjście poza zakres kończy program z `panic`, kod `101`).
+- **Struktury, unie, obiekty, interfejsy, enumy (ADT) i generyki `<T, ...>`:** patrz rozdziały [02](02_Functions_And_Adt.md) i [03](03_Oop_And_Interfaces.md).
 - **Wskaźniki na funkcje:** `fn(T0, T1) -> R`.
 - **Typy wyników z błędem:** `T ! E` oraz `void ! E` (patrz rozdział [04](04_Error_Handling.md)).
 
@@ -144,5 +145,9 @@ for i in 0..count:
 // Zakres domknięty 1..=4 (1, 2, 3, 4)
 for step in 1..=4:
     total += step
+
+// Iterowanie bezpośrednio po slice'ach []T i tablicach [T; N]
+for item in my_slice:
+    total += item
 ```
 Zmienna pętli `for` jest niemutowalna w obrębie ciała pętli.

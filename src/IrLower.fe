@@ -24,7 +24,8 @@ pub object IrLowerer:
                 loops: allocator.allocate(MAX_LOOPS * sizeof(LoopLabels)) cast *LoopLabels,
                 loop_depth: 0,
                 current_fn: null,
-                sret_vreg: -1
+                sret_vreg: -1,
+                bounds_panic_fn_id: -1
             }
 
         func lowerProgram(var self) -> void ! diag::CompilerError:
@@ -54,13 +55,14 @@ pub object IrLowerer:
             while m != null:
                 var fd = m.fns
                 while fd != null:
-                    val pcnt = fd.param_count + (fd.has_sret ? 1 : 0)
-                    fd.ir_id = self.program.addFunction(self.qualifiedName(m, fd.name), pcnt)
-                    self.configureFunctionAbi(fd)
+                    if fd.type_param_count == 0:
+                        val pcnt = fd.param_count + (fd.has_sret ? 1 : 0)
+                        fd.ir_id = self.program.addFunction(self.qualifiedName(m, fd.name), pcnt)
+                        self.configureFunctionAbi(fd)
                     fd = fd.next
                 var sd = m.structs
                 while sd != null:
-                    if sd.is_object:
+                    if sd.is_object && sd.type_param_count == 0:
                         var md = sd.methods
                         while md != null:
                             val pcnt = md.param_count + (md.has_sret ? 1 : 0)
@@ -89,17 +91,21 @@ pub object IrLowerer:
             while m != null:
                 var fd = m.fns
                 while fd != null:
-                    self.lowerFunction(fd)
+                    if fd.type_param_count == 0:
+                        self.lowerFunction(fd)
                     fd = fd.next
                 var sd = m.structs
                 while sd != null:
-                    if sd.is_object:
+                    if sd.is_object && sd.type_param_count == 0:
                         var md = sd.methods
                         while md != null:
                             self.lowerFunction(md)
                             md = md.method_next
                     sd = sd.next
                 m = m.next
+
+            if self.bounds_panic_fn_id >= 0:
+                self.emitBoundsPanicHelper()
 
             if self.diagnostics.hasErrors():
                 escape diag::CompilerError::createPhaseFailure(diag::ErrorPhase::IR_LOWER, "IR lowering failed")
@@ -114,6 +120,54 @@ pub object IrLowerer:
         loop_depth: i64
         current_fn: *ast::FnDecl
         sret_vreg: i64
+        bounds_panic_fn_id: i64
+
+        func emitBoundsPanicCall(var self, file_path: *u8, line: i64, message: *u8):
+            if self.bounds_panic_fn_id < 0:
+                self.bounds_panic_fn_id = self.program.addFunction("__ferrum_bounds_panic", 2)
+            var bb = alloc::ByteBuffer::create(self.allocator, 128)
+            bb.writeCString(file_path != null ? file_path : "<unknown>")
+            bb.writeByte(':')
+            bb.writeI64Decimal(line)
+            bb.writeCString(": panic: ")
+            bb.writeCString(message)
+            bb.writeByte('\n')
+            val msg_len = bb.length()
+            val rid = self.program.addRData(bb.asCString(), msg_len)
+            var args: [i64; 2]
+            args[0] = self.program.emitAddrRData(rid)
+            args[1] = self.program.emitConst(msg_len)
+            self.program.emitCall(false, self.bounds_panic_fn_id, -1, args cast *i64, 2)
+
+        func emitBoundsPanicHelper(var self):
+            val ext_get_std = self.program.addExtern("kernel32.dll", "GetStdHandle")
+            val ext_write   = self.program.addExtern("kernel32.dll", "WriteFile")
+            self.program.beginFunction(self.bounds_panic_fn_id)
+            val v_ptr = self.program.newVReg()
+            val v_len = self.program.newVReg()
+            self.program.emitParam(v_ptr, 0)
+            self.program.emitParam(v_len, 1)
+
+            var std_args: [i64; 1]
+            std_args[0] = self.program.emitConst(-12)
+            val v_stderr = self.program.newVReg()
+            self.program.emitCall(true, ext_get_std, v_stderr, std_args cast *i64, 1)
+
+            val written_off = self.program.allocateStack(8)
+            val v_written = self.program.emitAddrLocal(written_off)
+            var wr_args: [i64; 5]
+            wr_args[0] = v_stderr
+            wr_args[1] = v_ptr
+            wr_args[2] = v_len
+            wr_args[3] = v_written
+            wr_args[4] = self.program.emitConst(0)
+            self.program.emitCall(true, ext_write, -1, wr_args cast *i64, 5)
+
+            var ex_args: [i64; 1]
+            ex_args[0] = self.program.emitConst(101)
+            self.program.emitCall(true, self.program.exit_extern_id, -1, ex_args cast *i64, 1)
+            self.program.emitRet(self.program.emitConst(101))
+            self.program.endFunction()
 
         func findFnIn(m: *ast::Module, name: *u8) -> *ast::FnDecl:
             var f = m.fns
@@ -205,6 +259,20 @@ pub object IrLowerer:
                 return self.genExpr(ex.lhs)
 
             if k == ast::ExprKind::INDEX:
+                if ex.lhs.ty.kind == ast::TypeKind::SLICE:
+                    val v_sl   = self.genExpr(ex.lhs)
+                    val v_base = self.program.emitLoad(v_sl, 8)
+                    val v_len  = self.program.emitLoad(self.program.emitAddImm(v_sl, 8), 8)
+                    val v_idx  = self.genExpr(ex.rhs)
+                    val v_oob  = self.program.emitCmp(ir::IrCondition::UGE, v_idx, v_len)
+                    val lbl_ok = self.program.newLabel()
+                    self.program.emitBrZ(v_oob, lbl_ok)
+                    self.emitBoundsPanicCall(ex.file_path, ex.line, "slice index out of bounds")
+                    self.program.emitLabel(lbl_ok)
+                    var v_off = v_idx
+                    if ex.ty.size != 1:
+                        v_off = self.program.emitBinOp(ir::IrOp::MUL, v_idx, self.program.emitConst(ex.ty.size))
+                    return self.program.emitBinOp(ir::IrOp::ADD, v_base, v_off)
                 val v_base = self.genExpr(ex.lhs)
                 val v_idx  = self.genExpr(ex.rhs)
                 var v_off = v_idx
@@ -216,7 +284,8 @@ pub object IrLowerer:
                 val v_base = ex.auto_deref ? self.genExpr(ex.lhs) : self.genAddr(ex.lhs)
                 return self.program.emitAddImm(v_base, ex.int_val)
 
-            if (k == ast::ExprKind::STRUCT_LIT || k == ast::ExprKind::CALL || k == ast::ExprKind::CALL_INDIRECT ||
+            if (k == ast::ExprKind::STRUCT_LIT || k == ast::ExprKind::SLICE ||
+                k == ast::ExprKind::CALL || k == ast::ExprKind::CALL_INDIRECT ||
                 k == ast::ExprKind::IFACE_CALL || k == ast::ExprKind::BOX_IFACE ||
                 k == ast::ExprKind::IF || k == ast::ExprKind::MATCH || k == ast::ExprKind::BLOCK ||
                 k == ast::ExprKind::ENUM_VAL || k == ast::ExprKind::TRY_ESCAPE || k == ast::ExprKind::CATCH):
@@ -367,6 +436,50 @@ pub object IrLowerer:
             if k == ast::ExprKind::INDEX || k == ast::ExprKind::FIELD:
                 val v_addr = self.genAddr(ex)
                 return ast::isScalarType(ty) ? self.emitTypedLoad(v_addr, ty) : v_addr
+
+            if k == ast::ExprKind::SLICE:
+                val base_ty = ex.lhs.ty
+                val elem_sz = ty.elem.size
+                var v_base_ptr = -1
+                var v_base_len = -1
+                var has_known_len = false
+                if base_ty.kind == ast::TypeKind::SLICE:
+                    val v_sl = self.genExpr(ex.lhs)
+                    v_base_ptr    = self.program.emitLoad(v_sl, 8)
+                    v_base_len    = self.program.emitLoad(self.program.emitAddImm(v_sl, 8), 8)
+                    has_known_len = true
+                elif base_ty.kind == ast::TypeKind::ARRAY:
+                    v_base_ptr    = self.genExpr(ex.lhs)
+                    v_base_len    = self.program.emitConst(base_ty.count)
+                    has_known_len = true
+                else:
+                    v_base_ptr = self.genExpr(ex.lhs)
+
+                val v_start = ex.rhs != null ? self.genExpr(ex.rhs) : self.program.emitConst(0)
+                var v_end = v_base_len
+                if ex.extra != null:
+                    val v_e0 = self.genExpr(ex.extra)
+                    v_end = ex.auto_deref ? self.program.emitAddImm(v_e0, 1) : v_e0
+
+                val v_bad_start = self.program.emitCmp(ir::IrCondition::LT, v_start, self.program.emitConst(0))
+                val v_bad_order = self.program.emitCmp(ir::IrCondition::LT, v_end, v_start)
+                var v_bad = self.program.emitBinOp(ir::IrOp::OR, v_bad_start, v_bad_order)
+                if has_known_len:
+                    val v_bad_end = self.program.emitCmp(ir::IrCondition::GT, v_end, v_base_len)
+                    v_bad = self.program.emitBinOp(ir::IrOp::OR, v_bad, v_bad_end)
+                val lbl_ok = self.program.newLabel()
+                self.program.emitBrZ(v_bad, lbl_ok)
+                self.emitBoundsPanicCall(ex.file_path, ex.line, "slice range out of bounds")
+                self.program.emitLabel(lbl_ok)
+
+                val v_byte_off = elem_sz == 1 ? v_start : self.program.emitBinOp(ir::IrOp::MUL, v_start, self.program.emitConst(elem_sz))
+                val v_new_ptr  = self.program.emitBinOp(ir::IrOp::ADD, v_base_ptr, v_byte_off)
+                val v_new_len  = self.program.emitBinOp(ir::IrOp::SUB, v_end, v_start)
+                val slot_off   = self.program.allocateStackAligned(16, 8)
+                val v_slot     = self.program.emitAddrLocal(slot_off)
+                self.program.emitStore(v_slot, v_new_ptr, 8)
+                self.program.emitStore(self.program.emitAddImm(v_slot, 8), v_new_len, 8)
+                return v_slot
 
             if k == ast::ExprKind::UNARY:
                 val uop = ex.op
@@ -871,6 +984,62 @@ pub object IrLowerer:
             if k == ast::StmtKind::FOR:
                 val vs = st.var_sym
                 val ity = vs.ty
+                if st.expr == null:
+                    val src_ty = st.lhs.ty
+                    var v_data = -1
+                    var v_len  = -1
+                    if src_ty.kind == ast::TypeKind::SLICE:
+                        val v_sl = self.genExpr(st.lhs)
+                        v_data = self.program.emitLoad(v_sl, 8)
+                        v_len  = self.program.emitLoad(self.program.emitAddImm(v_sl, 8), 8)
+                    else:
+                        v_data = self.genExpr(st.lhs)
+                        v_len  = self.program.emitConst(src_ty.count)
+
+                    val v_idx = self.program.newVReg()
+                    self.program.emitMov(v_idx, self.program.emitConst(0))
+
+                    if ast::isScalarType(ity) && !vs.is_addr_taken:
+                        val vv = self.program.newVReg()
+                        vs.ir_vreg         = vv
+                        vs.ir_local_offset = -1
+                    else:
+                        val off = self.program.allocateStackAligned(ity.size, ity.align)
+                        vs.ir_vreg         = -1
+                        vs.ir_local_offset = off
+
+                    val lbl_cond = self.program.newLabel()
+                    val lbl_step = self.program.newLabel()
+                    val lbl_end  = self.program.newLabel()
+                    val lp = &self.loops[self.loop_depth]
+                    self.loop_depth += 1
+                    lp.continue_label = lbl_step
+                    lp.break_label    = lbl_end
+
+                    self.program.emitLabel(lbl_cond)
+                    self.program.emitBrZ(self.program.emitCmp(ir::IrCondition::LT, v_idx, v_len), lbl_end)
+
+                    val v_off = ity.size == 1 ? v_idx : self.program.emitBinOp(ir::IrOp::MUL, v_idx, self.program.emitConst(ity.size))
+                    val v_ep  = self.program.emitBinOp(ir::IrOp::ADD, v_data, v_off)
+                    if vs.ir_vreg >= 0:
+                        self.assignScalarVReg(vs.ir_vreg, self.emitTypedLoad(v_ep, ity), ity)
+                    else:
+                        val v_dst = self.program.emitAddrLocal(vs.ir_local_offset)
+                        if ast::isScalarType(ity):
+                            self.program.emitStore(v_dst, self.emitTypedLoad(v_ep, ity), ity.size)
+                        else:
+                            self.program.emitCopy(v_dst, v_ep, ity.size)
+
+                    self.genExpr(st.body)
+
+                    self.program.emitLabel(lbl_step)
+                    self.program.emitMov(v_idx, self.program.emitAddImm(v_idx, 1))
+                    self.program.emitJmp(lbl_cond)
+                    self.program.emitLabel(lbl_end)
+
+                    self.loop_depth -= 1
+                    return
+
                 val v_start = self.genExpr(st.lhs)
                 val v_end = self.program.newVReg()
                 self.assignScalarVReg(v_end, self.genExpr(st.expr), ity)

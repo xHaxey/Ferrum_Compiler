@@ -102,6 +102,20 @@ tests:
         exit: 42
         ir_roundtrip: true
 
+    test "18_slices":
+        src: "tests/18_slices.fe"
+        exit: 42
+        ir_roundtrip: true
+
+    test "19_slice_oob_panic":
+        src: "tests/19_slice_oob_panic.fe"
+        exit: 101
+
+    test "20_generics":
+        src: "tests/20_generics.fe"
+        exit: 42
+        ir_roundtrip: true
+
     test "err_immutable":
         src: "tests/err_immutable.fe"
         expect_error: "immutable"
@@ -215,3 +229,15 @@ tests:
     test "err_bad_align":
         src: "tests/err_bad_align.fe"
         expect_error: "positive power of two"
+
+    test "err_slice_ptr_no_end":
+        src: "tests/err_slice_ptr_no_end.fe"
+        expect_error: "slicing a raw pointer requires an end bound"
+
+    test "err_slice_assign_len":
+        src: "tests/err_slice_assign_len.fe"
+        expect_error: "read-only slice field"
+
+    test "err_generic_arity":
+        src: "tests/err_generic_arity.fe"
+        expect_error: "wrong number of generic type arguments"

@@ -115,7 +115,99 @@ pub object Parser:
                     return
                 self.advance()
 
-        // === Type parsing ===
+        // === Type parsing & generics helpers ===
+
+        func parseTypeParams(var self, out_count: *i64) -> *ast::TypeParam ! diag::CompilerError:
+            *out_count = 0
+            if self.currentKind() != lex::TokenKind::LT:
+                return null
+            self.advance()
+            var head: *ast::TypeParam = null
+            var tail: *ast::TypeParam = null
+            var cnt = 0
+            while true:
+                val pt = self.expect(lex::TokenKind::IDENT, "expected generic type parameter name")? escape
+                val tp = self.ast_ctx.allocator.allocate(sizeof(ast::TypeParam)) cast *ast::TypeParam
+                tp.name = lex::tokenText(pt)
+                if head == null:
+                    head = tp
+                else:
+                    tail.next = tp
+                tail = tp
+                cnt += 1
+                if self.currentKind() != lex::TokenKind::COMMA:
+                    break
+                self.advance()
+            self.expectClosingAngle()? escape
+            *out_count = cnt
+            return head
+
+        func expectClosingAngle(var self) -> void ! diag::CompilerError:
+            val tok = self.currentToken()
+            if tok.kind == lex::TokenKind::GT:
+                self.advance()
+                return
+            if tok.kind == lex::TokenKind::SHR:
+                // Split '>>' into two '>' tokens for nested generics like Vec<Option<i32>>
+                tok.kind = lex::TokenKind::GT
+                return
+            escape self.makeError("expected '>' to close generic type arguments")
+
+        func parseTypeArgList(var self, out_count: *i64) -> *ast::TypeRef ! diag::CompilerError:
+            self.expect(lex::TokenKind::LT, "expected '<'")? escape
+            var head: *ast::TypeRef = null
+            var tail: *ast::TypeRef = null
+            var cnt = 0
+            while true:
+                val tr = self.parseType()? escape
+                tr.next = null
+                if head == null:
+                    head = tr
+                else:
+                    tail.next = tr
+                tail = tr
+                cnt += 1
+                if self.currentKind() != lex::TokenKind::COMMA:
+                    break
+                self.advance()
+            self.expectClosingAngle()? escape
+            *out_count = cnt
+            return head
+
+        func canBeExprGenericArgs(self) -> bool:
+            if self.currentKind() != lex::TokenKind::LT:
+                return false
+            var p = self.pos + 1
+            var depth = 1
+            while p < self.token_count && depth > 0:
+                val k = self.tokens[p].kind
+                if k == lex::TokenKind::LT:
+                    depth += 1
+                elif k == lex::TokenKind::GT:
+                    depth -= 1
+                elif k == lex::TokenKind::SHR:
+                    depth -= 2
+                    if depth < 0:
+                        return false
+                elif (k != lex::TokenKind::IDENT && k != lex::TokenKind::COLON_COLON &&
+                      k != lex::TokenKind::COMMA && k != lex::TokenKind::STAR &&
+                      k != lex::TokenKind::LBRACK && k != lex::TokenKind::RBRACK &&
+                      k != lex::TokenKind::SEMI && k != lex::TokenKind::INT &&
+                      k != lex::TokenKind::LPAREN && k != lex::TokenKind::RPAREN &&
+                      k != lex::TokenKind::ARROW && k != lex::TokenKind::FN &&
+                      k != lex::TokenKind::BANG &&
+                      k != lex::TokenKind::I8 && k != lex::TokenKind::I16 &&
+                      k != lex::TokenKind::I32 && k != lex::TokenKind::I64 &&
+                      k != lex::TokenKind::U8 && k != lex::TokenKind::U16 &&
+                      k != lex::TokenKind::U32 && k != lex::TokenKind::U64 &&
+                      k != lex::TokenKind::F32 && k != lex::TokenKind::F64 &&
+                      k != lex::TokenKind::BOOL && k != lex::TokenKind::VOID):
+                    return false
+                p += 1
+            if depth != 0 || p >= self.token_count:
+                return false
+            val after = self.tokens[p].kind
+            return after == lex::TokenKind::COLON_COLON || after == lex::TokenKind::LBRACE || after == lex::TokenKind::LPAREN
 
         func parseBaseType(var self) -> *ast::TypeRef ! diag::CompilerError:
             val tok = self.currentToken()
@@ -134,6 +226,12 @@ pub object Parser:
                 return inner
             if tok.kind == lex::TokenKind::LBRACK:
                 self.advance()
+                if self.currentKind() == lex::TokenKind::RBRACK:
+                    self.advance()
+                    val elem_tr = self.parseBaseType()? escape
+                    val sref = self.ast_ctx.newTypeRef(ast::TypeRefKind::SLICE, fl, ln)
+                    sref.inner = elem_tr
+                    return sref
                 val elem_tr = self.parseType()? escape
                 self.expect(lex::TokenKind::SEMI, "expected ';' in array type [T; N]")? escape
                 val len_ex = self.parseExpr()? escape
@@ -207,6 +305,10 @@ pub object Parser:
                     ref.name      = lex::tokenText(t2)
                 else:
                     ref.name = lex::tokenText(tok)
+                if self.currentKind() == lex::TokenKind::LT:
+                    var tac = 0
+                    ref.type_args      = self.parseTypeArgList(&tac)? escape
+                    ref.type_arg_count = tac
                 return ref
             escape self.makeError("expected type")
 
@@ -428,13 +530,20 @@ pub object Parser:
                     val vt = self.expect(lex::TokenKind::IDENT, "expected identifier after '::'")? escape
                     val vname = lex::tokenText(vt)
 
+                    var mod_targs: *ast::TypeRef = null
+                    var mod_tcnt = 0
+                    if self.canBeExprGenericArgs():
+                        mod_targs = self.parseTypeArgList(&mod_tcnt)? escape
+
                     if self.currentKind() == lex::TokenKind::COLON_COLON:
                         self.advance()
-                        val vt3 = self.expect(lex::TokenKind::IDENT, "expected enum variant after '::'")? escape
+                        val vt3 = self.expect(lex::TokenKind::IDENT, "expected enum variant or method after '::'")? escape
                         val ev3 = self.ast_ctx.newExpr(ast::ExprKind::ENUM_VAL, fl, ln)
-                        ev3.mod_alias = name
-                        ev3.str_ptr   = vname
-                        ev3.var_name  = lex::tokenText(vt3)
+                        ev3.mod_alias      = name
+                        ev3.str_ptr        = vname
+                        ev3.var_name       = lex::tokenText(vt3)
+                        ev3.type_args      = mod_targs
+                        ev3.type_arg_count = mod_tcnt
                         if self.currentKind() == lex::TokenKind::LPAREN:
                             ev3.has_parens = true
                             var argc = 0
@@ -443,17 +552,54 @@ pub object Parser:
                         return ev3
 
                     if self.currentKind() == lex::TokenKind::LBRACE:
-                        return self.parseStructLiteralBody(name, vname, fl, ln)? escape
+                        val sl = self.parseStructLiteralBody(name, vname, fl, ln)? escape
+                        sl.type_args      = mod_targs
+                        sl.type_arg_count = mod_tcnt
+                        return sl
 
                     val ev = self.ast_ctx.newExpr(ast::ExprKind::ENUM_VAL, fl, ln)
-                    ev.str_ptr  = name
-                    ev.var_name = vname
+                    ev.str_ptr        = name
+                    ev.var_name       = vname
+                    ev.type_args      = mod_targs
+                    ev.type_arg_count = mod_tcnt
                     if self.currentKind() == lex::TokenKind::LPAREN:
                         ev.has_parens = true
                         var argc = 0
                         ev.lhs     = self.parseArgList(&argc)? escape
                         ev.str_len = argc
                     return ev
+
+                var targs: *ast::TypeRef = null
+                var tcnt = 0
+                if self.canBeExprGenericArgs():
+                    targs = self.parseTypeArgList(&tcnt)? escape
+                    if self.currentKind() == lex::TokenKind::COLON_COLON:
+                        self.advance()
+                        val vt = self.expect(lex::TokenKind::IDENT, "expected variant or static method after '::'")? escape
+                        val ev = self.ast_ctx.newExpr(ast::ExprKind::ENUM_VAL, fl, ln)
+                        ev.str_ptr        = name
+                        ev.var_name       = lex::tokenText(vt)
+                        ev.type_args      = targs
+                        ev.type_arg_count = tcnt
+                        if self.currentKind() == lex::TokenKind::LPAREN:
+                            ev.has_parens = true
+                            var argc = 0
+                            ev.lhs     = self.parseArgList(&argc)? escape
+                            ev.str_len = argc
+                        return ev
+                    if self.currentKind() == lex::TokenKind::LBRACE:
+                        val sl = self.parseStructLiteralBody(null, name, fl, ln)? escape
+                        sl.type_args      = targs
+                        sl.type_arg_count = tcnt
+                        return sl
+                    val ec = self.ast_ctx.newExpr(ast::ExprKind::CALL, fl, ln)
+                    ec.str_ptr        = name
+                    ec.type_args      = targs
+                    ec.type_arg_count = tcnt
+                    var argc = 0
+                    ec.lhs     = self.parseArgList(&argc)? escape
+                    ec.int_val = argc
+                    return ec
 
                 if self.currentKind() == lex::TokenKind::LBRACE:
                     return self.parseStructLiteralBody(null, name, fl, ln)? escape
@@ -504,7 +650,35 @@ pub object Parser:
 
                 if kind == lex::TokenKind::LBRACK:
                     val bt = self.advance()
+                    if self.currentKind() == lex::TokenKind::DOT_DOT || self.currentKind() == lex::TokenKind::DOT_DOT_EQ:
+                        val is_incl = self.currentKind() == lex::TokenKind::DOT_DOT_EQ
+                        self.advance()
+                        var end_ex: *ast::Expr = null
+                        if self.currentKind() != lex::TokenKind::RBRACK:
+                            end_ex = self.parseExpr()? escape
+                        self.expect(lex::TokenKind::RBRACK, "expected ']' after slice range")? escape
+                        val sx = self.ast_ctx.newExpr(ast::ExprKind::SLICE, bt.file_path, bt.line)
+                        sx.lhs        = lhs
+                        sx.rhs        = null
+                        sx.extra      = end_ex
+                        sx.auto_deref = is_incl
+                        lhs = sx
+                        continue
                     val idx = self.parseExpr()? escape
+                    if self.currentKind() == lex::TokenKind::DOT_DOT || self.currentKind() == lex::TokenKind::DOT_DOT_EQ:
+                        val is_incl = self.currentKind() == lex::TokenKind::DOT_DOT_EQ
+                        self.advance()
+                        var end_ex: *ast::Expr = null
+                        if self.currentKind() != lex::TokenKind::RBRACK:
+                            end_ex = self.parseExpr()? escape
+                        self.expect(lex::TokenKind::RBRACK, "expected ']' after slice range")? escape
+                        val sx = self.ast_ctx.newExpr(ast::ExprKind::SLICE, bt.file_path, bt.line)
+                        sx.lhs        = lhs
+                        sx.rhs        = idx
+                        sx.extra      = end_ex
+                        sx.auto_deref = is_incl
+                        lhs = sx
+                        continue
                     self.expect(lex::TokenKind::RBRACK, "expected ']' after index")? escape
                     val ix = self.ast_ctx.newExpr(ast::ExprKind::INDEX, bt.file_path, bt.line)
                     ix.lhs = lhs
@@ -792,10 +966,16 @@ pub object Parser:
                     arm.inner_pat = inner
                     self.expect(lex::TokenKind::RPAREN, "expected ')' after 'err(...)' pattern")? escape
                     return
+                var pat_targs: *ast::TypeRef = null
+                var pat_tcnt = 0
+                if self.currentKind() == lex::TokenKind::LT:
+                    pat_targs = self.parseTypeArgList(&pat_tcnt)? escape
                 if self.currentKind() == lex::TokenKind::COLON_COLON:
                     self.advance()
                     val vt = self.expect(lex::TokenKind::IDENT, "expected identifier after '::'")? escape
                     arm.pat_kind = ast::PatKind::ENUM_VAR
+                    if pat_targs == null && self.currentKind() == lex::TokenKind::LT:
+                        pat_targs = self.parseTypeArgList(&pat_tcnt)? escape
                     if self.currentKind() == lex::TokenKind::COLON_COLON:
                         self.advance()
                         val vt3 = self.expect(lex::TokenKind::IDENT, "expected variant name after '::'")? escape
@@ -805,6 +985,8 @@ pub object Parser:
                     else:
                         arm.pat_name     = nm
                         arm.pat_var_name = lex::tokenText(vt)
+                    arm.pat_type_args      = pat_targs
+                    arm.pat_type_arg_count = pat_tcnt
                     if self.currentKind() == lex::TokenKind::LPAREN:
                         self.advance()
                         var fh: *ast::PatField = null
@@ -933,15 +1115,15 @@ pub object Parser:
                 val vnt = self.expect(lex::TokenKind::IDENT, "expected loop variable name after 'for'")? escape
                 self.expect(lex::TokenKind::IN, "expected 'in' in for loop")? escape
                 val start_ex = self.parseExpr()? escape
+                var end_ex: *ast::Expr = null
                 var is_incl = false
                 if self.currentKind() == lex::TokenKind::DOT_DOT:
                     self.advance()
+                    end_ex = self.parseExpr()? escape
                 elif self.currentKind() == lex::TokenKind::DOT_DOT_EQ:
                     self.advance()
                     is_incl = true
-                else:
-                    escape self.makeError("expected '..' or '..=' in for range")
-                val end_ex = self.parseExpr()? escape
+                    end_ex = self.parseExpr()? escape
                 val body = self.parseColonBlock()? escape
                 val sf = self.ast_ctx.newStmt(ast::StmtKind::FOR, fl, ln)
                 sf.name         = lex::tokenText(vnt)
@@ -1378,6 +1560,8 @@ pub object Parser:
             if kind == lex::TokenKind::ENUM:
                 self.advance()
                 val ent = self.expect(lex::TokenKind::IDENT, "expected enum name")? escape
+                var etp_cnt = 0
+                val etparams = self.parseTypeParams(&etp_cnt)? escape
                 self.expect(lex::TokenKind::COLON, "expected ':' after enum name")? escape
                 self.expect(lex::TokenKind::NEWLINE, "expected newline after 'enum Name:'")? escape
                 self.expect(lex::TokenKind::INDENT, "expected indented enum variants")? escape
@@ -1436,10 +1620,12 @@ pub object Parser:
                         self.advance()
                 self.expect(lex::TokenKind::DEDENT, "expected dedent to close enum")? escape
                 val ed = self.ast_ctx.allocator.allocate(sizeof(ast::EnumDecl)) cast *ast::EnumDecl
-                ed.name          = lex::tokenText(ent)
-                ed.is_pub        = is_pub
-                ed.owner_mod     = m
-                ed.variants      = vh
+                ed.name             = lex::tokenText(ent)
+                ed.is_pub           = is_pub
+                ed.owner_mod        = m
+                ed.type_params      = etparams
+                ed.type_param_count = etp_cnt
+                ed.variants         = vh
                 ed.variant_count = vcnt
                 ed.is_adt        = is_adt
                 ed.file_path     = fl
@@ -1451,6 +1637,8 @@ pub object Parser:
                 val is_union = kind == lex::TokenKind::UNION
                 self.advance()
                 val snt = self.expect(lex::TokenKind::IDENT, is_union ? "expected union name" : "expected struct name")? escape
+                var stp_cnt = 0
+                val stparams = self.parseTypeParams(&stp_cnt)? escape
                 self.expect(lex::TokenKind::COLON, is_union ? "expected ':' after union name" : "expected ':' after struct name")? escape
                 self.expect(lex::TokenKind::NEWLINE, "expected newline after declaration header")? escape
                 self.expect(lex::TokenKind::INDENT, "expected indented fields")? escape
@@ -1478,13 +1666,15 @@ pub object Parser:
                         self.advance()
                 self.expect(lex::TokenKind::DEDENT, "expected dedent to close declaration")? escape
                 val sd = self.ast_ctx.allocator.allocate(sizeof(ast::StructDecl)) cast *ast::StructDecl
-                sd.name       = lex::tokenText(snt)
-                sd.is_pub     = is_pub
-                sd.is_union   = is_union
-                sd.is_packed  = is_packed
-                sd.align_expr = align_expr
-                sd.owner_mod  = m
-                sd.fields     = fh
+                sd.name             = lex::tokenText(snt)
+                sd.is_pub           = is_pub
+                sd.is_union         = is_union
+                sd.is_packed        = is_packed
+                sd.align_expr       = align_expr
+                sd.owner_mod        = m
+                sd.type_params      = stparams
+                sd.type_param_count = stp_cnt
+                sd.fields           = fh
                 sd.file_path  = fl
                 sd.line       = ln
                 Parser::appendStruct(m, sd)
@@ -1546,15 +1736,19 @@ pub object Parser:
             if kind == lex::TokenKind::OBJECT:
                 self.advance()
                 val ont = self.expect(lex::TokenKind::IDENT, "expected object name")? escape
+                var otp_cnt = 0
+                val otparams = self.parseTypeParams(&otp_cnt)? escape
                 val sd = self.ast_ctx.allocator.allocate(sizeof(ast::StructDecl)) cast *ast::StructDecl
-                sd.name       = lex::tokenText(ont)
-                sd.is_pub     = is_pub
-                sd.is_object  = true
-                sd.is_packed  = is_packed
-                sd.align_expr = align_expr
-                sd.owner_mod  = m
-                sd.file_path  = fl
-                sd.line       = ln
+                sd.name             = lex::tokenText(ont)
+                sd.is_pub           = is_pub
+                sd.is_object        = true
+                sd.is_packed        = is_packed
+                sd.align_expr       = align_expr
+                sd.owner_mod        = m
+                sd.type_params      = otparams
+                sd.type_param_count = otp_cnt
+                sd.file_path        = fl
+                sd.line             = ln
 
                 if self.currentKind() == lex::TokenKind::EXTENDS:
                     self.advance()
@@ -1671,6 +1865,8 @@ pub object Parser:
             if kind == lex::TokenKind::FUNC:
                 self.advance()
                 val fnt = self.expect(lex::TokenKind::IDENT, "expected function name")? escape
+                var ftp_cnt = 0
+                val ftparams = self.parseTypeParams(&ftp_cnt)? escape
                 var fcnt = 0
                 val fparams = self.parseParams(&fcnt)? escape
                 var fret: *ast::TypeRef = null
@@ -1693,10 +1889,12 @@ pub object Parser:
                 else:
                     fbody = self.parseColonBlock()? escape
                 val fnd = self.ast_ctx.allocator.allocate(sizeof(ast::FnDecl)) cast *ast::FnDecl
-                fnd.name         = lex::tokenText(fnt)
-                fnd.is_pub       = is_pub
-                fnd.owner_mod    = m
-                fnd.is_expr_body = is_expr_body
+                fnd.name             = lex::tokenText(fnt)
+                fnd.is_pub           = is_pub
+                fnd.owner_mod        = m
+                fnd.type_params      = ftparams
+                fnd.type_param_count = ftp_cnt
+                fnd.is_expr_body     = is_expr_body
                 fnd.params       = fparams
                 fnd.param_count  = fcnt
                 fnd.ret_tref     = fret
